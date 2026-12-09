@@ -1,23 +1,27 @@
 # AgentAtlas
 
-**Find what your AI agents made. Compare revisions. Return to the conversation that explains them.**
+**Keep your AI project’s files and revisions tied to the chats that produced them.**
 
-[下载 macOS 版](https://github.com/vvanjune/AgentAtlas/releases/latest) · [简体中文](README.zh-CN.md)
+[Download for macOS](https://github.com/vvanjune/AgentAtlas/releases/latest) · [简体中文](README.zh-CN.md)
 
-AgentAtlas is a local-first macOS workspace for the files created across **Codex, WorkBuddy, and Antigravity**. Browse figures, PDFs, spreadsheets, reference libraries, and scripts together by project, conversation, or delivery batch.
+Work with the same AI agent on a project for a while and the history adds up. One chat produces a draft report, the next revises a figure, and another reruns the analysis. When you return a week later, finding the right version can mean opening several chats and folders before you know what changed or why.
+
+AgentAtlas gives that project one local workspace. Find outputs by conversation or delivery batch, compare the revisions you kept, and reopen the original chat when you need the context.
 
 ![AgentAtlas comparing two versions of a sample café location analysis](docs/version-comparison.png)
 
-*Version comparison in the interactive demo, using sample data.*
+*Two revisions shown side by side, with earlier versions available in the timeline. Sample data from the interactive demo.*
 
-## From scattered files to a project you can pick up again
+## Find the file, compare revisions, and recover the context
 
-- **Browse across agents.** Group outputs by project or delivery batch, switch between the tree and gallery, and search filenames, indexed prompts, and notes with **⌘K**.
-- **See what changed between revisions.** Open a visual artifact’s version timeline, then compare two candidates side by side or drag the overlay slider. AgentAtlas suggests versions from existing files, so keeping distinct revisions on disk makes them available for comparison.
-- **Return to the original conversation.** Inspect provenance from a file or batch. When a supported conversation is identified, open it directly in **Codex** or **WorkBuddy**.
-- **Hand off a project with context.** Star final files, organize them into collections, and export a copy with a provenance manifest.
+- **Organize a project across conversations.** Browse figures, reports, spreadsheets, reference libraries, and scripts by project, chat, or delivery batch. Use **⌘K** to search filenames, indexed prompts, and notes.
+- **Compare versions of a figure.** Pick two revisions from the timeline and inspect them side by side or drag the overlay slider to see exactly where a label, layout, or value changed. AgentAtlas suggests candidates from the files you keep on disk.
+- **Open the chat behind the file.** Look up the source of a file or delivery batch, then reopen the linked conversation in **Codex** or **WorkBuddy**.
+- **Keep track of what you delivered.** Star final files, group them into collections, and export copies with a provenance manifest.
 
-AgentAtlas builds a local, read-only index of your sources. Original files stay where you keep them, and the app does not upload your files or chat history.
+AgentAtlas indexes local outputs from **Codex, WorkBuddy, and Antigravity**. If several agents work on the same project, their files can appear in one project view.
+
+AgentAtlas builds a local, read-only index. Original files stay in their folders and your files and chat history stay on your Mac.
 
 ## Get started on macOS
 
