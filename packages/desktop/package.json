@@ -1,0 +1,42 @@
+{
+  "name": "@agent-atlas/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "author": "AgentAtlas",
+  "description": "AgentAtlas macOS Desktop App",
+  "type": "module",
+  "main": "./dist/electron/main.mjs",
+  "scripts": {
+    "dev": "node scripts/dev-electron.mjs",
+    "build:electron": "node scripts/build-electron.mjs",
+    "build:renderer": "vite build",
+    "build": "pnpm run build:electron && pnpm run build:renderer",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.electron.json && tsc --noEmit -p tsconfig.preload.json",
+    "pack": "electron-builder --mac --dir && codesign --force --deep --sign - release/mac-arm64/AgentAtlas.app",
+    "dist:mac": "electron-builder --mac",
+    "test": "echo 'desktop smoke tested via core/adapters + build'"
+  },
+  "dependencies": {
+    "@agent-atlas/adapters": "workspace:*",
+    "@agent-atlas/core": "workspace:*",
+    "@dagrejs/dagre": "^1.1.4",
+    "@xyflow/react": "^12.4.4",
+    "chokidar": "^4.0.3",
+    "clsx": "^2.1.1",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@types/node": "^22.13.10",
+    "@types/react": "^19.0.8",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^35.1.5",
+    "electron-builder": "^25.1.8",
+    "tailwindcss": "^4.0.9",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}

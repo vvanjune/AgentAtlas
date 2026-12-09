@@ -1,0 +1,19 @@
+appId: com.agentatlas.desktop
+productName: AgentAtlas
+directories:
+  output: release
+electronDist: node_modules/electron/dist
+files:
+  - dist/**/*
+  - package.json
+  - "!node_modules/**/*"
+mac:
+  category: public.app-category.productivity
+  target:
+    - dir
+  darkModeSupport: true
+  extendInfo:
+    NSDesktopFolderUsageDescription: "AgentAtlas 需要只读访问您的桌面文件夹，以展示各 Agent 生成的图表缩略图与文件溯源信息。"
+    NSDocumentsFolderUsageDescription: "AgentAtlas 需要只读访问您的文稿文件夹，以展示各 Agent 生成的图表缩略图与文件溯源信息。"
+    NSDownloadsFolderUsageDescription: "AgentAtlas 需要只读访问您的下载文件夹，以展示各 Agent 生成的附件缩略图与文件溯源信息。"
+asar: true

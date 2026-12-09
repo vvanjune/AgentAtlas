@@ -1,0 +1,145 @@
+import type {
+  AgentSyncStats,
+  AgentType,
+  AtlasDatabase,
+  SyncProgressEvent,
+} from '@agent-atlas/core';
+import { AntigravityAdapter } from './antigravity-adapter.js';
+import { createArtifactRecorder, type AgentAdapter } from './base.js';
+import { CodexAdapter } from './codex-adapter.js';
+import { runManifestAndHistoricalBackfill } from './extractors/manifest-backfill.js';
+import { WorkBuddyAdapter } from './workbuddy-adapter.js';
+
+export class SyncManager {
+  private readonly adapters: Map<AgentType, AgentAdapter>;
+  private syncing = false;
+
+  constructor(
+    private readonly db: AtlasDatabase,
+    customAdapters?: AgentAdapter[]
+  ) {
+    const list: AgentAdapter[] = customAdapters ?? [
+      new AntigravityAdapter(),
+      new CodexAdapter(),
+      new WorkBuddyAdapter(),
+    ];
+    this.adapters = new Map(list.map((a) => [a.agentType, a]));
+  }
+
+  isSyncing(): boolean {
+    return this.syncing;
+  }
+
+  async detectAll(): Promise<Record<AgentType, { available: boolean; dataDir: string; reason?: string }>> {
+    const out = {} as Record<AgentType, { available: boolean; dataDir: string; reason?: string }>;
+    for (const [type, adapter] of this.adapters.entries()) {
+      out[type] = await adapter.detect();
+    }
+    return out;
+  }
+
+  async syncAll(options?: {
+    agents?: AgentType[];
+    forceFull?: boolean;
+    onProgress?: (event: SyncProgressEvent) => void;
+  }): Promise<Record<AgentType, AgentSyncStats>> {
+    if (this.syncing) {
+      throw new Error('同步正在进行中，请稍候');
+    }
+
+    this.syncing = true;
+    const touchedArtifactIds = new Set<string>();
+    const results = {} as Record<AgentType, AgentSyncStats>;
+    const targets: AgentType[] = options?.agents ?? ['antigravity', 'codex', 'workbuddy'];
+
+    try {
+      options?.onProgress?.({
+        phase: 'starting',
+        message: '开始扫描本地 Agent 会话与产出文件…',
+      });
+
+      for (const agentType of targets) {
+        const adapter = this.adapters.get(agentType);
+        if (!adapter) continue;
+
+        const counters = { artifacts: 0, events: 0 };
+        const recorder = createArtifactRecorder(this.db, touchedArtifactIds, counters);
+
+        try {
+          const stat = await adapter.sync({
+            db: this.db,
+            forceFull: options?.forceFull,
+            onProgress: options?.onProgress,
+            recordArtifact: recorder,
+          });
+          stat.artifactsIndexed = counters.artifacts;
+          stat.eventsIndexed = counters.events;
+          results[agentType] = stat;
+        } catch (err) {
+          results[agentType] = {
+            agentType,
+            available: false,
+            projectsIndexed: 0,
+            sessionsIndexed: 0,
+            artifactsIndexed: counters.artifacts,
+            eventsIndexed: counters.events,
+            durationMs: 0,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+
+      // Tier 0 manifest & historical README/build-record/script backfill
+      const backfillCounters = { artifacts: 0, events: 0 };
+      const backfillRecorder = createArtifactRecorder(this.db, touchedArtifactIds, backfillCounters);
+      options?.onProgress?.({
+        phase: 'scanning',
+        message: '正在解析交付清单（artifact-manifest.json）与历史说明文档…',
+      });
+      const bfStats = runManifestAndHistoricalBackfill(this.db, backfillRecorder, { forceFull: options?.forceFull });
+      for (const id of bfStats.removedBatchArtifactIds) touchedArtifactIds.add(id);
+
+      const hasSessionChanges = Object.values(results).some(
+        (s) => s.sessionsIndexed > 0 || s.artifactsIndexed > 0 || s.eventsIndexed > 0
+      );
+      const hasChanges =
+        Boolean(options?.forceFull) ||
+        touchedArtifactIds.size > 0 ||
+        bfStats.manifestItemsIndexed > 0 ||
+        bfStats.historicalItemsRecovered > 0 ||
+        hasSessionChanges;
+
+      if (hasChanges) {
+        // Recompute canonical artifact roles, reasonCodes, and multi-format visual groupIds
+        options?.onProgress?.({
+          phase: 'scanning',
+          message: '正在计算文件用途角色与多格式聚合分组…',
+        });
+        this.db.recomputeArtifactRoles();
+      }
+
+      if (touchedArtifactIds.size > 0 || options?.forceFull) {
+        options?.onProgress?.({
+          phase: 'scanning',
+          message: `正在更新全文搜索索引 (${touchedArtifactIds.size} 个文件)…`,
+        });
+        if (options?.forceFull || touchedArtifactIds.size > 500) {
+          this.db.rebuildSearchIndex();
+        } else {
+          this.db.rebuildSearchIndex(Array.from(touchedArtifactIds));
+        }
+      }
+
+      options?.onProgress?.({
+        phase: 'completed',
+        message: hasChanges ? `同步完成，本次更新 ${touchedArtifactIds.size} 个文件索引` : '本地索引已是最新',
+        hasChanges,
+        stats: results,
+      });
+
+      return results;
+    } finally {
+      this.syncing = false;
+    }
+  }
+}

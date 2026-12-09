@@ -1,0 +1,8 @@
+node_modules/
+dist/
+release/
+.pnpm-store/
+.vite/
+*.tsbuildinfo
+.DS_Store
+*.log
