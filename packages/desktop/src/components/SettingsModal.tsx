@@ -49,15 +49,19 @@ const TABS: Array<{ id: SettingsTab; label: string; icon: React.ComponentType<{ 
   { id: 'data', label: '数据与快捷键', icon: Database },
 ];
 
-const SHORTCUTS: Array<{ keys: string; desc: string }> = [
-  { keys: '⌘ ,', desc: '打开设置窗口' },
-  { keys: '⌘ K', desc: '跨 Agent 全局搜索产出' },
-  { keys: 'Space', desc: '悬停或选中文件时唤起 Quick Look 原生预览' },
-  { keys: '⌘ 1 / 2 / 3', desc: '切换按 Agent 树 / 聚合项目树 / 文章专题' },
-  { keys: '⌘ \\', desc: '一键切换可视化树画布与大纲画廊' },
-  { keys: '⌘ R', desc: '立即增量同步已启用来源' },
-  { keys: '⌘ ⇧ R', desc: '全量重建本地索引' },
-];
+function getPlatformShortcuts(): Array<{ keys: string; desc: string }> {
+  const isMac = window.atlasApi.platform === 'darwin';
+  const mod = isMac ? '⌘' : 'Ctrl';
+  return [
+    { keys: `${mod} ,`, desc: '打开设置窗口' },
+    { keys: `${mod} K`, desc: '跨 Agent 全局搜索产出' },
+    { keys: 'Space', desc: isMac ? '悬停或选中文件时唤起 Quick Look 原生预览' : '悬停或选中文件时用系统默认应用预览' },
+    { keys: `${mod} 1 / 2 / 3`, desc: '切换按 Agent 树 / 聚合项目树 / 文章专题' },
+    { keys: `${mod} \\`, desc: '切换画布、交付批次与画廊（专题仅画布和画廊）' },
+    { keys: `${mod} R`, desc: '立即增量同步已启用来源' },
+    { keys: isMac ? '⌘ ⇧ R' : 'Ctrl + Shift + R', desc: '全量重建本地索引' },
+  ];
+}
 
 function ToggleSwitch({
   checked,
@@ -189,7 +193,7 @@ export function SettingsModal({
           </nav>
 
           <div className="mt-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)]/70 p-2.5 text-[10px] text-[var(--text-muted)]">
-            <div className="font-semibold text-[var(--text-secondary)]">AgentAtlas v0.1.0</div>
+            <div className="font-semibold text-[var(--text-secondary)]">AgentAtlas v{__APP_VERSION__}</div>
             <div className="mt-0.5 leading-relaxed">Local-First · 严格只读采集 · 零数据上传</div>
           </div>
         </div>
@@ -562,7 +566,7 @@ export function SettingsModal({
                       className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-2.5 py-1 text-[11px] font-medium hover:border-indigo-400"
                     >
                       <FolderOpen className="h-3.5 w-3.5 text-sky-500" />
-                      在 Finder 中打开
+                      {window.atlasApi.platform === 'win32' ? '在文件资源管理器中打开' : '在 Finder 中打开'}
                     </button>
                   </div>
 
@@ -622,7 +626,7 @@ export function SettingsModal({
                     常用快捷键
                   </div>
                   <div className="divide-y divide-[var(--border-subtle)] text-xs">
-                    {SHORTCUTS.map((s) => (
+                    {getPlatformShortcuts().map((s) => (
                       <div key={s.keys} className="flex items-center justify-between py-1.5">
                         <span className="text-[var(--text-secondary)]">{s.desc}</span>
                         <kbd className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--text-primary)]">

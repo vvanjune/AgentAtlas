@@ -1,13 +1,14 @@
 {
   "name": "agent-atlas",
-  "version": "0.1.0",
+  "version": "0.1.1-rc.1",
   "private": true,
-  "description": "macOS desktop app for multi-Agent artifact provenance tree (Antigravity, Codex, WorkBuddy)",
+  "description": "Windows and macOS desktop app for multi-Agent artifact provenance tree (Antigravity, Codex, WorkBuddy)",
   "type": "module",
   "scripts": {
     "dev": "pnpm --filter @agent-atlas/desktop dev",
     "build": "pnpm --filter @agent-atlas/core build && pnpm --filter @agent-atlas/adapters build && pnpm --filter @agent-atlas/desktop build",
     "pack": "pnpm build && pnpm --filter @agent-atlas/desktop run pack",
+    "pack:win": "pnpm build && pnpm --filter @agent-atlas/desktop run pack:win",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test"
   },

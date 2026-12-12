@@ -114,7 +114,7 @@ export class AntigravityAdapter implements AgentAdapter {
             if (!projId) {
               projId = stableId('proj', 'antigravity', unified.unifiedKey);
               projCache.set(unified.unifiedKey, projId);
-              ctx.db.upsertProject({
+              if (ctx.db.upsertProject({
                 id: projId,
                 agentType: 'antigravity',
                 externalId: unified.unifiedKey,
@@ -123,8 +123,9 @@ export class AntigravityAdapter implements AgentAdapter {
                 unifiedKey: unified.unifiedKey,
                 createdAtMs: updatedAtMs,
                 updatedAtMs,
-              });
-              stats.projectsIndexed++;
+              })) {
+                stats.projectsIndexed++;
+              }
             }
 
             const parentSessionId =
@@ -137,7 +138,8 @@ export class AntigravityAdapter implements AgentAdapter {
               truncateSnippet(String(r.preview ?? ''), 64) ||
               `Antigravity ${convId.slice(0, 8)}`;
 
-            ctx.db.upsertSession({
+            stats.scannedSessions = (stats.scannedSessions ?? 0) + 1;
+            if (ctx.db.upsertSession({
               id: sessionId,
               agentType: 'antigravity',
               externalId: convId,
@@ -150,8 +152,9 @@ export class AntigravityAdapter implements AgentAdapter {
               archived: false,
               createdAtMs: updatedAtMs,
               updatedAtMs,
-            });
-            stats.sessionsIndexed++;
+            })) {
+              stats.sessionsIndexed++;
+            }
 
             conversations.push({
               convId,

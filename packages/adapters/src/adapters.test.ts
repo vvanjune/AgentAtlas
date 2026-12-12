@@ -1,10 +1,11 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { AtlasDatabase } from '@agent-atlas/core';
+import { AtlasDatabase, stableId, type SyncProgressEvent } from '@agent-atlas/core';
 import {
   AntigravityAdapter,
   CodexAdapter,
@@ -611,4 +612,475 @@ describe('@agent-atlas/adapters', () => {
 
     atlasDb.close();
   });
+
+  it('A1: protects original files and reserved manifest files in both copy and hardlink exports', () => {
+    const root = makeTmpDir('atlas-a1-export-');
+    const srcDir = path.join(root, 'src');
+    const exportDir = path.join(root, 'exports');
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.mkdirSync(exportDir, { recursive: true });
+
+    const sha256 = (buf: Buffer) => crypto.createHash('sha256').update(buf).digest('hex');
+
+    const runCase = (mode: 'copy' | 'hardlink') => {
+      const subSrc = path.join(srcDir, mode);
+      fs.mkdirSync(subSrc, { recursive: true });
+
+      const userManifestJson = path.join(subSrc, 'manifest.json');
+      const userManifestMd = path.join(subSrc, 'PROVENANCE_MANIFEST.md');
+      const normalCsv = path.join(subSrc, 'results.csv');
+
+      const jsonBytes = Buffer.from(JSON.stringify({ customUserPayload: mode, secret: 12345 }), 'utf8');
+      const mdBytes = Buffer.from(`# USER ORIGINAL MARKDOWN (${mode})\nDO NOT OVERWRITE\n`, 'utf8');
+      const csvBytes = Buffer.from(`col1,col2\n${mode},42\n`, 'utf8');
+
+      fs.writeFileSync(userManifestJson, jsonBytes);
+      fs.writeFileSync(userManifestMd, mdBytes);
+      fs.writeFileSync(normalCsv, csvBytes);
+
+      const jsonOrigHash = sha256(jsonBytes);
+      const mdOrigHash = sha256(mdBytes);
+      const csvOrigHash = sha256(csvBytes);
+
+      const db = new AtlasDatabase(':memory:');
+      const now = Date.now();
+      const registerFile = (filePath: string, cat: 'code' | 'document' | 'data', mime: string) => {
+        const id = db.upsertArtifact({
+          id: stableId('art', filePath),
+          canonicalPath: filePath,
+          fileName: path.basename(filePath),
+          ext: path.extname(filePath).toLowerCase(),
+          category: cat,
+          mimeType: mime,
+          fileSize: fs.statSync(filePath).size,
+          mtimeMs: now,
+          existsOnDisk: true,
+          contentHash: '',
+          firstSeenMs: now,
+          lastSeenMs: now,
+        });
+        return id;
+      };
+
+      const idJson = registerFile(userManifestJson, 'code', 'application/json');
+      const idMd = registerFile(userManifestMd, 'document', 'text/markdown');
+      const idCsv = registerFile(normalCsv, 'data', 'text/csv');
+
+      const col = db.createCollection({ name: `A1_${mode}` });
+      // Also create a subfolder colliding with reserved name `manifest.json`
+      const collidingFolder = db.createCollectionNode({ collectionId: col.id, name: 'manifest.json' });
+      db.addCollectionItem({ collectionId: col.id, nodeId: null, itemType: 'artifact', refId: idJson });
+      db.addCollectionItem({ collectionId: col.id, nodeId: null, itemType: 'artifact', refId: idMd });
+      db.addCollectionItem({ collectionId: col.id, nodeId: collidingFolder.id, itemType: 'artifact', refId: idCsv });
+
+      const res = exportCollectionBundle(db, {
+        collectionId: col.id,
+        targetDir: exportDir,
+        mode,
+        includeManifest: true,
+      });
+
+      expect(res.errors).toEqual([]);
+      expect(res.exportedFiles).toBe(3);
+      expect(res.skippedMissing).toBe(0);
+
+      // Verify original source bytes & hashes are completely intact
+      expect(sha256(fs.readFileSync(userManifestJson))).toBe(jsonOrigHash);
+      expect(sha256(fs.readFileSync(userManifestMd))).toBe(mdOrigHash);
+      expect(sha256(fs.readFileSync(normalCsv))).toBe(csvOrigHash);
+
+      // Verify generated manifests exist and are NOT overwritten by attachments
+      const generatedJson = JSON.parse(fs.readFileSync(res.manifestJsonPath, 'utf8')) as {
+        exportedFiles: number;
+        entries: Array<{ fileName: string; exportedRelativePath: string; contentHash: string; fileSize: number }>;
+      };
+      const generatedMd = fs.readFileSync(res.manifestMarkdownPath, 'utf8');
+      expect(generatedJson.exportedFiles).toBe(3);
+      expect(generatedMd).toContain(`# A1_${mode} — 产出溯源归档清单`);
+
+      // Verify every exported attachment exists at its manifest relative path with exact original bytes & hash
+      const relPaths = new Set<string>();
+      for (const entry of generatedJson.entries) {
+        relPaths.add(entry.exportedRelativePath);
+        const exportedAbs = path.join(res.exportRoot, entry.exportedRelativePath);
+        expect(fs.existsSync(exportedAbs)).toBe(true);
+        const exportedBytes = fs.readFileSync(exportedAbs);
+        const exportedHash = sha256(exportedBytes);
+        expect(exportedHash).toBe(entry.contentHash);
+        expect(exportedBytes.length).toBe(entry.fileSize);
+
+        if (entry.fileName === 'manifest.json') {
+          expect(entry.exportedRelativePath).not.toBe('manifest.json');
+          expect(exportedHash).toBe(jsonOrigHash);
+          if (mode === 'hardlink') {
+            expect(fs.statSync(exportedAbs).nlink).toBeGreaterThanOrEqual(2);
+          }
+        } else if (entry.fileName === 'PROVENANCE_MANIFEST.md') {
+          expect(entry.exportedRelativePath).not.toBe('PROVENANCE_MANIFEST.md');
+          expect(exportedHash).toBe(mdOrigHash);
+          if (mode === 'hardlink') {
+            expect(fs.statSync(exportedAbs).nlink).toBeGreaterThanOrEqual(2);
+          }
+        } else if (entry.fileName === 'results.csv') {
+          expect(exportedHash).toBe(csvOrigHash);
+          expect(entry.exportedRelativePath.startsWith('manifest.json_2')).toBe(true);
+        }
+      }
+      expect(relPaths.size).toBe(3);
+
+      // Without manifest: no generated manifest files, and attachments are safely deduplicated against sibling folder names
+      const noManifestRes = exportCollectionBundle(db, {
+        collectionId: col.id,
+        targetDir: exportDir,
+        mode: 'copy',
+        includeManifest: false,
+      });
+      expect(noManifestRes.exportedFiles).toBe(3);
+      expect(noManifestRes.errors).toEqual([]);
+      expect(noManifestRes.manifestJsonPath).toBe('');
+      expect(noManifestRes.manifestMarkdownPath).toBe('');
+      expect(sha256(fs.readFileSync(path.join(noManifestRes.exportRoot, 'manifest_2.json')))).toBe(jsonOrigHash);
+      expect(sha256(fs.readFileSync(path.join(noManifestRes.exportRoot, 'PROVENANCE_MANIFEST.md')))).toBe(mdOrigHash);
+      expect(sha256(fs.readFileSync(path.join(noManifestRes.exportRoot, 'manifest.json', 'results.csv')))).toBe(csvOrigHash);
+
+      db.close();
+    };
+
+    runCase('copy');
+    runCase('hardlink');
+  });
+
+  it('C1: preserves turn-1 final reply delivery when user references that file in turn-2', async () => {
+    const root = makeTmpDir('atlas-c1-chrono-');
+    const projDir = path.join(root, 'proj');
+    const codexDir = path.join(root, '.codex');
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+
+    const reportCsv = path.join(projDir, 'report.csv');
+    const rawInputCsv = path.join(projDir, 'raw_input.csv');
+    fs.writeFileSync(reportCsv, 'metric,val\nacc,0.95\n');
+    fs.writeFileSync(rawInputCsv, 'raw,x\n1,2\n');
+
+    const now = Date.now();
+    const threadId = '30000000-0000-0000-0000-000000000001';
+    const cState = new DatabaseSync(path.join(codexDir, 'state_5.sqlite'));
+    cState.exec(`
+      CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, created_at_ms INT, updated_at_ms INT);
+      CREATE TABLE project_roots (project_id TEXT, position INT, path TEXT);
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, rollout_path TEXT, created_at INT, updated_at INT,
+        created_at_ms INT, updated_at_ms INT, cwd TEXT, name TEXT, title TEXT,
+        first_user_message TEXT, preview TEXT, model TEXT, archived INT,
+        project_id TEXT, attached_thread_parent_id TEXT
+      );
+      CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
+    `);
+    cState.prepare('INSERT INTO projects VALUES (?,?,?,?)').run('p1', 'ChronoProj', now, now);
+    cState.prepare('INSERT INTO project_roots VALUES (?,?,?)').run('p1', 0, projDir);
+    cState
+      .prepare('INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(threadId, '', Math.floor(now / 1000), Math.floor(now / 1000), now, now, projDir, '交付测试', '', '请分析', '请分析', 'gpt-5', 0, 'p1', null);
+    cState.close();
+
+    const cHist = new DatabaseSync(path.join(codexDir, 'thread_history_1.sqlite'));
+    cHist.exec(`
+      CREATE TABLE thread_items (
+        thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INT,
+        created_at_ms INT, item_json TEXT, item_type TEXT
+      );
+    `);
+    const ins = cHist.prepare('INSERT INTO thread_items VALUES (?,?,?,?,?,?,?)');
+    // Turn 1: user supplies raw_input.csv, assistant delivers report.csv via final_answer markdown link only
+    ins.run(
+      threadId,
+      'turn1',
+      'i1',
+      1,
+      now,
+      JSON.stringify({ type: 'userMessage', content: [{ type: 'text', text: `请基于 \`${rawInputCsv}\` 生成结果表` }] }),
+      'userMessage'
+    );
+    ins.run(
+      threadId,
+      'turn1',
+      'i2',
+      2,
+      now + 100,
+      JSON.stringify({ phase: 'final_answer', text: `分析完成，请查看 [报告](<${reportCsv}>) 与输入 \`${rawInputCsv}\`` }),
+      'agentMessage'
+    );
+    // Turn 2: user references report.csv asking for review!
+    ins.run(
+      threadId,
+      'turn2',
+      'i3',
+      3,
+      now + 200,
+      JSON.stringify({ type: 'userMessage', content: [{ type: 'text', text: `请再帮我复核一下 \`${reportCsv}\` 的数值` }] }),
+      'userMessage'
+    );
+    ins.run(
+      threadId,
+      'turn2',
+      'i4',
+      4,
+      now + 300,
+      JSON.stringify({ phase: 'final_answer', text: `已复核 \`${reportCsv}\`，结论无误` }),
+      'agentMessage'
+    );
+    cHist.close();
+
+    const db = new AtlasDatabase(':memory:');
+    const manager = new SyncManager(db, [new CodexAdapter({ codexDir })]);
+    await manager.syncAll();
+
+    expect(db.getArtifactByPath(reportCsv)?.role).toBe('deliverable');
+    expect(db.getArtifactByPath(rawInputCsv)?.role).toBe('reference');
+    const batchesAfterInc = db.listDeliveryBatches();
+    expect(batchesAfterInc.some((b) => b.files.some((f) => f.artifact.canonicalPath === reportCsv))).toBe(true);
+
+    // Full resync must also preserve turn-1 delivery
+    await manager.syncAll({ forceFull: true });
+    expect(db.getArtifactByPath(reportCsv)?.role).toBe('deliverable');
+    expect(db.getArtifactByPath(rawInputCsv)?.role).toBe('reference');
+    expect(db.listDeliveryBatches().some((b) => b.files.some((f) => f.artifact.canonicalPath === reportCsv))).toBe(true);
+
+    db.close();
+  });
+
+  it('C2: isolates malformed Codex item_json per session, reports errors without advancing bad watermark, and recovers on fix', async () => {
+    const root = makeTmpDir('atlas-c2-corrupt-');
+    const projDir = path.join(root, 'proj');
+    const codexDir = path.join(root, '.codex');
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+
+    const goodCsv = path.join(projDir, 'good.csv');
+    const recoveredCsv = path.join(projDir, 'recovered.csv');
+    fs.writeFileSync(goodCsv, 'a\n1\n');
+    fs.writeFileSync(recoveredCsv, 'b\n2\n');
+
+    const now = Date.now();
+    const goodThread = '40000000-0000-0000-0000-000000000001';
+    const badThread = '40000000-0000-0000-0000-000000000002';
+
+    const cState = new DatabaseSync(path.join(codexDir, 'state_5.sqlite'));
+    cState.exec(`
+      CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, created_at_ms INT, updated_at_ms INT);
+      CREATE TABLE project_roots (project_id TEXT, position INT, path TEXT);
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, rollout_path TEXT, created_at INT, updated_at INT,
+        created_at_ms INT, updated_at_ms INT, cwd TEXT, name TEXT, title TEXT,
+        first_user_message TEXT, preview TEXT, model TEXT, archived INT,
+        project_id TEXT, attached_thread_parent_id TEXT
+      );
+      CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
+    `);
+    cState.prepare('INSERT INTO projects VALUES (?,?,?,?)').run('p1', 'IsolateProj', now, now);
+    cState.prepare('INSERT INTO project_roots VALUES (?,?,?)').run('p1', 0, projDir);
+    const insT = cState.prepare('INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+    insT.run(goodThread, '', Math.floor(now / 1000), Math.floor(now / 1000), now, now, projDir, 'Good', '', 'Good', 'Good', 'gpt-5', 0, 'p1', null);
+    insT.run(badThread, '', Math.floor(now / 1000), Math.floor(now / 1000), now, now, projDir, 'Bad', '', 'Bad', 'Bad', 'gpt-5', 0, 'p1', null);
+    cState.close();
+
+    const cHist = new DatabaseSync(path.join(codexDir, 'thread_history_1.sqlite'));
+    cHist.exec(`
+      CREATE TABLE thread_items (
+        thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INT,
+        created_at_ms INT, item_json TEXT, item_type TEXT
+      );
+    `);
+    const insI = cHist.prepare('INSERT INTO thread_items VALUES (?,?,?,?,?,?,?)');
+    insI.run(goodThread, 't1', 'g1', 1, now, JSON.stringify({ type: 'fileChange', changes: [{ path: goodCsv, kind: { type: 'add' } }] }), 'fileChange');
+    insI.run(badThread, 't1', 'b1', 1, now, '{corrupt_json', 'agentMessage');
+    cHist.close();
+
+    const db = new AtlasDatabase(':memory:');
+    const manager = new SyncManager(db, [new CodexAdapter({ codexDir })]);
+    const events1: SyncProgressEvent[] = [];
+    const stats1 = await manager.syncAll({ onProgress: (e) => events1.push(e) });
+
+    // Good thread indexed despite bad thread's corrupt JSON
+    expect(db.getArtifactByPath(goodCsv)).not.toBeNull();
+    expect(stats1.codex.errorCount).toBe(1);
+    expect(stats1.codex.error).toBeTruthy();
+
+    // Terminal event must report error, NEVER "本地索引已是最新"
+    const lastEv1 = events1[events1.length - 1];
+    expect(lastEv1.phase).toBe('error');
+    expect(lastEv1.failedAgents?.[0]?.agentType).toBe('codex');
+    expect(lastEv1.message).not.toContain('本地索引已是最新');
+
+    // Bad thread watermark was NOT advanced
+    expect(db.getWatermark(`codex:thread:${goodThread}`)).not.toBeNull();
+    expect(db.getWatermark(`codex:thread:${badThread}`)).toBeNull();
+
+    // Repair the corrupt item_json without changing thread updated_at_ms -> next incremental sync must recover it
+    const repairHist = new DatabaseSync(path.join(codexDir, 'thread_history_1.sqlite'));
+    repairHist
+      .prepare('UPDATE thread_items SET item_json = ?, item_type = ? WHERE item_id = ?')
+      .run(JSON.stringify({ type: 'fileChange', changes: [{ path: recoveredCsv, kind: { type: 'add' } }] }), 'fileChange', 'b1');
+    repairHist.close();
+
+    const events2: SyncProgressEvent[] = [];
+    const stats2 = await manager.syncAll({ onProgress: (e) => events2.push(e) });
+    expect(stats2.codex.errorCount).toBeUndefined();
+    expect(db.getArtifactByPath(recoveredCsv)).not.toBeNull();
+    expect(db.getWatermark(`codex:thread:${badThread}`)).not.toBeNull();
+    expect(events2[events2.length - 1].phase).toBe('completed');
+
+    db.close();
+  });
+
+  it('C3/C4/D1/D3: handles path alias replay after relocation, disk deletion/recovery, zero-change syncs, and batch export', async () => {
+    const root = makeTmpDir('atlas-c3c4d1d3-');
+    const projDir = path.join(root, 'proj');
+    const codexDir = path.join(root, '.codex');
+    const exportDir = path.join(root, 'exports');
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.mkdirSync(exportDir, { recursive: true });
+
+    const oldPath = path.join(projDir, 'draft_report.csv');
+    const movedPath = path.join(projDir, 'final_report.csv');
+    const replyOnlyPath = path.join(projDir, 'reply_attached.csv');
+    fs.writeFileSync(oldPath, 'x\n1\n');
+    fs.writeFileSync(replyOnlyPath, 'y\n2\n');
+
+    const now = Date.now();
+    const threadId = '50000000-0000-0000-0000-000000000001';
+
+    const cState = new DatabaseSync(path.join(codexDir, 'state_5.sqlite'));
+    cState.exec(`
+      CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, created_at_ms INT, updated_at_ms INT);
+      CREATE TABLE project_roots (project_id TEXT, position INT, path TEXT);
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, rollout_path TEXT, created_at INT, updated_at INT,
+        created_at_ms INT, updated_at_ms INT, cwd TEXT, name TEXT, title TEXT,
+        first_user_message TEXT, preview TEXT, model TEXT, archived INT,
+        project_id TEXT, attached_thread_parent_id TEXT
+      );
+      CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
+    `);
+    cState.prepare('INSERT INTO projects VALUES (?,?,?,?)').run('p1', 'E2EProj', now, now);
+    cState.prepare('INSERT INTO project_roots VALUES (?,?,?)').run('p1', 0, projDir);
+    cState
+      .prepare('INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(threadId, '', Math.floor(now / 1000), Math.floor(now / 1000), now, now, projDir, 'E2E', '', 'E2E', 'E2E', 'gpt-5', 0, 'p1', null);
+    cState.close();
+
+    const cHist = new DatabaseSync(path.join(codexDir, 'thread_history_1.sqlite'));
+    cHist.exec(`
+      CREATE TABLE thread_items (
+        thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INT,
+        created_at_ms INT, item_json TEXT, item_type TEXT
+      );
+    `);
+    const ins = cHist.prepare('INSERT INTO thread_items VALUES (?,?,?,?,?,?,?)');
+    ins.run(threadId, 't1', 'i1', 1, now, JSON.stringify({ type: 'fileChange', changes: [{ path: oldPath, kind: { type: 'add' } }] }), 'fileChange');
+    ins.run(threadId, 't1', 'i2', 2, now + 10, JSON.stringify({ phase: 'final_answer', text: `见 [附件](${replyOnlyPath})` }), 'agentMessage');
+    cHist.close();
+
+    const db = new AtlasDatabase(':memory:');
+    const manager = new SyncManager(db, [new CodexAdapter({ codexDir })]);
+    await manager.syncAll();
+
+    const oldArt = db.getArtifactByPath(oldPath)!;
+    db.updateArtifactMeta(oldArt.id, { statusFlag: 'final', userNote: '保留备注' });
+    const col = db.createCollection({ name: 'RelocCol' });
+    db.addCollectionItem({ collectionId: col.id, itemType: 'artifact', refId: oldArt.id });
+
+    // C3: move file & relocate -> forceFull replay of oldPath event must NOT throw UNIQUE constraint failed: artifacts.id
+    fs.renameSync(oldPath, movedPath);
+    db.relocateArtifact(oldArt.id, movedPath, { exists: true, fileSize: 4, mtimeMs: now + 50, contentHash: 'h' });
+    await expect(manager.syncAll({ forceFull: true })).resolves.toBeDefined();
+
+    const afterReloc = db.getArtifactById(oldArt.id)!;
+    expect(afterReloc.canonicalPath).toBe(movedPath);
+    expect(afterReloc.statusFlag).toBe('final');
+    expect(afterReloc.userNote).toBe('保留备注');
+    expect(db.getArtifactProvenance(oldArt.id)?.collections.length).toBe(1);
+
+    // C4: delete replyOnlyPath without touching Codex DB -> incremental sync detects missing; restore -> recovers
+    fs.unlinkSync(replyOnlyPath);
+    await manager.syncAll();
+    expect(db.getArtifactByPath(replyOnlyPath)?.existsOnDisk).toBe(false);
+
+    fs.writeFileSync(replyOnlyPath, 'y\n2\n');
+    await manager.syncAll();
+    expect(db.getArtifactByPath(replyOnlyPath)?.existsOnDisk).toBe(true);
+
+    // D1: zero-change incremental sync triggers zero unnecessary DB writes
+    const changesBefore = (db.db.prepare('SELECT total_changes() AS c').get() as { c: number }).c;
+    const zeroStats = await manager.syncAll();
+    const changesAfter = (db.db.prepare('SELECT total_changes() AS c').get() as { c: number }).c;
+    expect(zeroStats.codex.sessionsIndexed).toBe(0);
+    expect(zeroStats.codex.artifactsIndexed).toBe(0);
+    expect(changesAfter - changesBefore).toBe(0);
+
+    // D3: batch export of 100 files completes fast and cleanly
+    const batchCol = db.createCollection({ name: 'Perf100' });
+    db.runInTransaction(() => {
+      for (let i = 0; i < 100; i++) {
+        const f = path.join(projDir, `bulk_${i}.csv`);
+        fs.writeFileSync(f, 'a,b\n1,2\n');
+        const id = db.upsertArtifact({
+          id: stableId('art', f),
+          canonicalPath: f,
+          fileName: `bulk_${i}.csv`,
+          ext: '.csv',
+          category: 'data',
+          mimeType: 'text/csv',
+          fileSize: 8,
+          mtimeMs: now,
+          existsOnDisk: true,
+          contentHash: '',
+          firstSeenMs: now,
+          lastSeenMs: now,
+        });
+        db.addCollectionItem({ collectionId: batchCol.id, itemType: 'artifact', refId: id });
+      }
+    });
+    const t0 = performance.now();
+    const bulkRes = exportCollectionBundle(db, {
+      collectionId: batchCol.id,
+      targetDir: exportDir,
+      mode: 'copy',
+      includePrivateProvenance: false,
+    });
+    const exportMs = performance.now() - t0;
+    expect(bulkRes.exportedFiles).toBe(100);
+    expect(bulkRes.errors).toEqual([]);
+    expect(exportMs).toBeLessThan(1500);
+
+    db.close();
+  });
+});
+
+it('exports Windows device names, dotted aliases and case collisions as distinct safe files', () => {
+  const root = makeTmpDir('atlas-windows-');
+  const db = new AtlasDatabase(':memory:');
+  try {
+    const col = db.createCollection({ name: 'CON.project' });
+    const folder = db.createCollectionNode({ collectionId: col.id, name: 'NUL.draft' });
+    const names = ['aux.test.csv', 'AUX.TEST.csv', 'lpt1.csv', 'PRN.csv', '新\n表.csv'];
+    for (const [index, customLabel] of names.entries()) {
+      const fileName = index + '.csv';
+      const canonicalPath = path.join(root, fileName);
+      fs.writeFileSync(canonicalPath, String(index));
+      const refId = db.upsertArtifact({ id: String(index), canonicalPath, fileName, ext: '.csv',
+        category: 'data', mimeType: 'text/csv', fileSize: 1, existsOnDisk: true, contentHash: '',
+        firstSeenMs: 1, lastSeenMs: 1, mtimeMs: 1 });
+      db.addCollectionItem({ collectionId: col.id, nodeId: folder.id, itemType: 'artifact', refId, customLabel });
+    }
+    const res = exportCollectionBundle(db, { collectionId: col.id, targetDir: root, mode: 'copy' });
+    expect(res.errors).toEqual([]);
+    expect(path.basename(res.exportRoot)).toMatch(/^_CON\.project/);
+    const files = fs.readdirSync(path.join(res.exportRoot, '_NUL.draft'));
+    expect(new Set(files.map(n => n.toLowerCase())).size).toBe(names.length);
+    for (const file of files) expect(file).not.toMatch(/^(aux|prn|lpt1)\.|[\r\n]/i);
+  } finally {
+    db.close();
+  }
 });

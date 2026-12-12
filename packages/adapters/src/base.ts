@@ -59,7 +59,10 @@ export function createArtifactRecorder(
   touchedArtifactIds: Set<string>,
   counters: { artifacts: number; events: number }
 ): (params: RecordArtifactParams) => string | null {
-  const seenArtCache = new Map<string, { id: string; mtimeMs: number; fileSize: number; contentHash: string }>();
+  const seenArtCache = new Map<
+    string,
+    { id: string; mtimeMs: number; fileSize: number; contentHash: string; isAliasReplay?: boolean }
+  >();
 
   return (params: RecordArtifactParams): string | null => {
     const canonicalPath = normalizeFilePath(params.rawPath, params.baseCwd);
@@ -75,10 +78,30 @@ export function createArtifactRecorder(
           fileSize: existing.fileSize,
           contentHash: existing.contentHash,
         };
+      } else {
+        const aliased = db.getArtifactByAlias(canonicalPath);
+        if (aliased) {
+          const probe = statAndFingerprint(canonicalPath);
+          if (!probe.exists) {
+            // Historical event replay on an old path after relocation: keep target artifact ID without overwriting its new canonical_path
+            cached = {
+              id: aliased.id,
+              mtimeMs: aliased.mtimeMs,
+              fileSize: aliased.fileSize,
+              contentHash: aliased.contentHash,
+              isAliasReplay: true,
+            };
+          } else {
+            // A brand-new file appeared at the old path: remove stale alias so it is indexed independently
+            db.deletePathAlias(canonicalPath);
+          }
+        }
       }
     }
 
-    const fp = statAndFingerprint(canonicalPath, cached?.mtimeMs, cached?.fileSize, cached?.contentHash);
+    const fp = cached?.isAliasReplay
+      ? { exists: false, fileSize: cached.fileSize, mtimeMs: cached.mtimeMs, contentHash: cached.contentHash }
+      : statAndFingerprint(canonicalPath, cached?.mtimeMs, cached?.fileSize, cached?.contentHash);
     const { ext, category, mimeType } = classifyFile(canonicalPath);
 
     // If inferred (Tier 3/4/backfill) and file doesn't exist on disk, skip to avoid noisy phantom entries
@@ -91,29 +114,35 @@ export function createArtifactRecorder(
       return null;
     }
 
-    const artId = db.upsertArtifact({
-      id: cached?.id ?? stableId('art', canonicalPath),
-      canonicalPath,
-      fileName: path.basename(canonicalPath),
-      ext,
-      category,
-      mimeType,
-      fileSize: fp.fileSize,
-      mtimeMs: fp.mtimeMs,
-      existsOnDisk: fp.exists,
-      contentHash: fp.contentHash,
-      groupId: params.groupId,
-      purpose: params.purpose,
-      origin: params.origin,
-      firstSeenMs: params.occurredAtMs,
-      lastSeenMs: params.occurredAtMs,
-    });
+    let artId: string;
+    if (cached?.isAliasReplay) {
+      artId = cached.id;
+    } else {
+      artId = db.upsertArtifact({
+        id: cached?.id ?? stableId('art', canonicalPath),
+        canonicalPath,
+        fileName: path.basename(canonicalPath),
+        ext,
+        category,
+        mimeType,
+        fileSize: fp.fileSize,
+        mtimeMs: fp.mtimeMs,
+        existsOnDisk: fp.exists,
+        contentHash: fp.contentHash,
+        groupId: params.groupId,
+        purpose: params.purpose,
+        origin: params.origin,
+        firstSeenMs: params.occurredAtMs,
+        lastSeenMs: params.occurredAtMs,
+      });
+    }
 
     seenArtCache.set(canonicalPath, {
       id: artId,
       mtimeMs: fp.mtimeMs,
       fileSize: fp.fileSize,
       contentHash: fp.contentHash,
+      isAliasReplay: cached?.isAliasReplay,
     });
 
     if (!touchedArtifactIds.has(artId)) {

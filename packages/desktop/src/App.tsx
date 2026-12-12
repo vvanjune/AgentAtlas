@@ -289,10 +289,8 @@ export function App() {
     setDrawerWidth(450);
   }, []);
 
-  const loadDataSeqRef = useRef(0);
-  const loadData = useCallback(async () => {
-    const seq = ++loadDataSeqRef.current;
-    const opts: TreeFilterOptions = {
+  const currentTreeFilterOptions = useMemo<TreeFilterOptions>(
+    () => ({
       mode: treeMode,
       agentFilter,
       enabledAgents: stableEnabledAgents,
@@ -301,10 +299,25 @@ export function App() {
       statusFilter,
       collectionId: treeMode === 'collection' && selectedCollectionId ? selectedCollectionId : undefined,
       limitSessionsPerProject: settings.limitSessionsPerProject,
-    };
+    }),
+    [
+      treeMode,
+      agentFilter,
+      stableEnabledAgents,
+      settings.limitSessionsPerProject,
+      selectedCategories,
+      selectedRoles,
+      statusFilter,
+      selectedCollectionId,
+    ]
+  );
+
+  const loadDataSeqRef = useRef(0);
+  const loadData = useCallback(async () => {
+    const seq = ++loadDataSeqRef.current;
     const [nextStats, nextTree, nextCols] = await Promise.all([
       window.atlasApi.getOverviewStats(stableEnabledAgents),
-      window.atlasApi.getTree(opts),
+      window.atlasApi.getTree(currentTreeFilterOptions),
       window.atlasApi.listCollections(),
     ]);
     if (seq !== loadDataSeqRef.current) return;
@@ -313,16 +326,48 @@ export function App() {
       setTree(nextTree);
       setCollections(nextCols);
     });
-  }, [
-    treeMode,
-    agentFilter,
-    stableEnabledAgents,
-    settings.limitSessionsPerProject,
-    selectedCategories,
-    selectedRoles,
-    statusFilter,
-    selectedCollectionId,
-  ]);
+  }, [stableEnabledAgents, currentTreeFilterOptions]);
+
+  const handleLoadOverflow = useCallback(
+    async (parentNodeId: string, overflowNode: TreeNodeDTO) => {
+      if (!overflowNode.overflow) return;
+      const seq = loadDataSeqRef.current;
+      const res = await window.atlasApi.loadTreeOverflow({
+        ...overflowNode.overflow,
+        filter: currentTreeFilterOptions,
+      });
+      if (seq !== loadDataSeqRef.current) return;
+      setTree((prevTree) => {
+        if (!prevTree) return prevTree;
+        const patchNode = (node: TreeNodeDTO): TreeNodeDTO => {
+          if (node.id === parentNodeId) {
+            const withoutOld = node.children.filter((c) => c.id !== overflowNode.id);
+            const seenIds = new Set(withoutOld.map((c) => c.id));
+            const merged = [...withoutOld];
+            for (const added of res.nodes) {
+              if (!seenIds.has(added.id)) {
+                seenIds.add(added.id);
+                merged.push(added);
+              }
+            }
+            if (res.overflowNode) {
+              merged.push(res.overflowNode);
+            }
+            return { ...node, children: merged };
+          }
+          let changed = false;
+          const nextChildren = node.children.map((ch) => {
+            const nextCh = patchNode(ch);
+            if (nextCh !== ch) changed = true;
+            return nextCh;
+          });
+          return changed ? { ...node, children: nextChildren } : node;
+        };
+        return patchNode(prevTree);
+      });
+    },
+    [currentTreeFilterOptions]
+  );
 
   const triggerSync = useCallback(
     async (forceFull = false, agentsOverride?: AgentType[]) => {
@@ -339,8 +384,6 @@ export function App() {
       setSyncing(true);
       try {
         await window.atlasApi.syncAll({ agents: targetAgents, forceFull });
-        setDataVersion((v) => v + 1);
-        await loadData();
       } catch (err) {
         setSyncProgress({
           phase: 'error',
@@ -350,7 +393,7 @@ export function App() {
         setSyncing(false);
       }
     },
-    [syncing, stableEnabledAgents, loadData]
+    [syncing, stableEnabledAgents]
   );
 
   // Load persisted settings on startup, apply launch defaults, and optionally trigger startup sync
@@ -370,7 +413,6 @@ export function App() {
           setSyncing(true);
           try {
             await window.atlasApi.syncAll({ agents: loaded.enabledAgents, forceFull: false });
-            if (!cancelled) setDataVersion((v) => v + 1);
           } catch (err) {
             if (!cancelled) {
               setSyncProgress({
@@ -398,13 +440,16 @@ export function App() {
     void loadData();
   }, [settingsLoaded, loadData]);
 
+  const loadDataRef = useRef(loadData);
+  loadDataRef.current = loadData;
+
   // Subscribe to Electron IPC sync progress & native menu shortcuts
   useEffect(() => {
     const unsubProgress = window.atlasApi.onSyncProgress((ev) => {
       setSyncProgress(ev);
-      if (ev.phase === 'completed' && ev.hasChanges !== false) {
+      if ((ev.phase === 'completed' || ev.phase === 'error') && ev.hasChanges) {
         setDataVersion((v) => v + 1);
-        void loadData();
+        void loadDataRef.current();
       }
     });
     const unsubMenu = window.atlasApi.onMenuCommand((cmd) => {
@@ -443,7 +488,7 @@ export function App() {
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setSearchOpen(true);
-      } else if (e.code === 'Space' && !inInput && !searchOpen && !settingsOpen) {
+      } else if (e.code === 'Space' && !e.repeat && !target?.closest('button, a, [contenteditable=true]') && !inInput && !searchOpen && !settingsOpen) {
         const quickLookTargetId = hoveredArtifactIdRef.current ?? actionMenu?.artifact.id ?? selectedArtifactId;
         if (quickLookTargetId) {
           e.preventDefault();
@@ -501,6 +546,8 @@ export function App() {
   };
 
   const handleDeleteCollection = async (id: string) => {
+    const name = collections.find((c) => c.id === id)?.name ?? '';
+    if (!window.confirm('删除专题「' + name + '」及其归集记录？此操作无法撤销，磁盘原文件会保留。')) return;
     await window.atlasApi.deleteCollection(id);
     if (selectedCollectionId === id) setSelectedCollectionId('');
     await loadData();
@@ -650,7 +697,7 @@ export function App() {
           <button
             onClick={() => openSettings('agents')}
             className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-            title="偏好设置 (⌘,)"
+            title={window.atlasApi.platform === 'darwin' ? '偏好设置 (⌘,)' : '偏好设置 (Ctrl+,)'}
           >
             <Settings className="h-4 w-4" />
           </button>
@@ -1053,16 +1100,31 @@ export function App() {
 
           {/* Bottom Sync Status Footer */}
           <div className="shrink-0 border-t border-[var(--border-subtle)] px-3 py-2 text-[10px] text-[var(--text-muted)]">
-            <div className="flex items-center gap-1.5 truncate">
-              <Sparkles className="h-3 w-3 shrink-0 text-indigo-400" />
-              <span className="truncate">
-                {syncing
-                  ? syncProgress?.message || '正在同步本地 Agent…'
-                  : stats?.lastSyncMs
-                    ? `上次同步：${formatRelativeTime(stats.lastSyncMs)}`
-                    : '只读本地索引就绪'}
-              </span>
-            </div>
+            {!syncing && (syncProgress?.phase === 'error' || (syncProgress?.failedAgents && syncProgress.failedAgents.length > 0)) ? (
+              <div className="flex items-center justify-between gap-2 text-rose-600 dark:text-rose-400">
+                <span className="flex min-w-0 items-center gap-1.5" title={syncProgress?.message}>
+                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                  <span className="truncate">{syncProgress?.message || '同步失败'}</span>
+                </span>
+                <button
+                  onClick={() => void triggerSync(false)}
+                  className="shrink-0 rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold hover:bg-rose-500/25"
+                >
+                  重试
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 truncate">
+                <Sparkles className="h-3 w-3 shrink-0 text-indigo-400" />
+                <span className="truncate">
+                  {syncing
+                    ? syncProgress?.message || '正在同步本地 Agent…'
+                    : stats?.lastSyncMs
+                      ? `上次同步：${formatRelativeTime(stats.lastSyncMs)}`
+                      : '只读本地索引就绪'}
+                </span>
+              </div>
+            )}
           </div>
         </aside>
 
@@ -1120,6 +1182,12 @@ export function App() {
               tree={tree}
               focusedRootNode={deferredFocusedRootNode}
               selectedArtifactId={selectedArtifactId}
+              selectedArtifactSessionIds={
+                selectedArtifactId && selectedArtifactSessions.artifactId === selectedArtifactId
+                  ? selectedArtifactSessions.sessionIds
+                  : undefined
+              }
+              onLoadOverflow={handleLoadOverflow}
               onClickArtifact={handleClickArtifact}
               onContextMenuArtifact={handleContextMenuArtifact}
               onHoverArtifact={handleHoverArtifact}
@@ -1129,6 +1197,8 @@ export function App() {
           ) : (
             <OutlineGalleryView
               tree={deferredStageTree}
+              treeFilterOptions={currentTreeFilterOptions}
+              dataVersion={dataVersion}
               selectedArtifactId={selectedArtifactId}
               selectedArtifactSessionIds={
                 selectedArtifactId && selectedArtifactSessions.artifactId === selectedArtifactId
@@ -1145,6 +1215,7 @@ export function App() {
               onOutlineWidthChange={setOutlineWidth}
               canExitFocus={Boolean(focusedRootId)}
               onExitFocus={() => handleFocusProject(null)}
+              onLoadOverflow={handleLoadOverflow}
               onClickArtifact={handleClickArtifact}
               onContextMenuArtifact={handleContextMenuArtifact}
               onHoverArtifact={handleHoverArtifact}
@@ -1213,10 +1284,13 @@ export function App() {
         onChanged={() => void loadData()}
       />
 
-      <ExportBundleModal
-        collection={exportingCollection}
-        onClose={() => setExportingCollection(null)}
-      />
+      {exportingCollection && (
+        <ExportBundleModal
+          key={exportingCollection.id}
+          collection={exportingCollection}
+          onClose={() => setExportingCollection(null)}
+        />
+      )}
 
       <ArtifactActionMenu
         menu={actionMenu}

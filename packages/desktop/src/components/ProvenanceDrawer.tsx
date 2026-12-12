@@ -87,7 +87,7 @@ function isVisualComparable(a: Pick<ArtifactRecord, 'category' | 'ext' | 'exists
 }
 
 function getParentFolderLabel(canonicalPath: string): string {
-  const parts = canonicalPath.split('/').filter(Boolean);
+  const parts = canonicalPath.split(/[\\/]/).filter(Boolean);
   return parts.length >= 2 ? parts[parts.length - 2] : '';
 }
 
@@ -986,7 +986,7 @@ export function ProvenanceDrawer({
                                 {s.existsOnDisk && (
                                   <button
                                     type="button"
-                                    title="Quick Look 预览"
+                                    title={window.atlasApi.platform === 'win32' ? '系统预览' : 'Quick Look 预览'}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       void window.atlasApi.quickLookFile(s.id);
@@ -1071,7 +1071,7 @@ export function ProvenanceDrawer({
                             {!canCompare && s.existsOnDisk && (
                               <button
                                 type="button"
-                                title="Quick Look 预览"
+                                title={window.atlasApi.platform === 'win32' ? '系统预览' : 'Quick Look 预览'}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   void window.atlasApi.quickLookFile(s.id);

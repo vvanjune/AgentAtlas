@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { Check, FolderPlus, Package, Plus, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, Check, FolderPlus, Package, Plus, RotateCcw, X } from 'lucide-react';
 import type { CollectionNodeRecord, CollectionRecord, ExportResultDTO } from '@agent-atlas/core';
 
 interface AddToCollectionModalProps {
@@ -212,17 +212,36 @@ export function ExportBundleModal({ collection, onClose }: ExportBundleModalProp
   const [includePrivateProvenance, setIncludePrivateProvenance] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [result, setResult] = useState<ExportResultDTO | null>(null);
+  const [ipcError, setIpcError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
+
+  useEffect(() => {
+    requestSeqRef.current += 1;
+    setTargetDir('');
+    setMode('copy');
+    setOnlyFinal(false);
+    setIncludePrivateProvenance(false);
+    setExporting(false);
+    setResult(null);
+    setIpcError(null);
+    return () => {
+      requestSeqRef.current += 1;
+    };
+  }, [collection?.id]);
 
   if (!collection) return null;
 
   const handleChooseDir = async () => {
+    const request = requestSeqRef.current;
     const dir = await window.atlasApi.chooseExportDirectory();
-    if (dir) setTargetDir(dir);
+    if (dir && request === requestSeqRef.current) setTargetDir(dir);
   };
 
   const handleExport = async () => {
-    if (!targetDir) return;
+    if (!targetDir || exporting) return;
+    const seq = ++requestSeqRef.current;
     setExporting(true);
+    setIpcError(null);
     try {
       const res = await window.atlasApi.exportCollection({
         collectionId: collection.id,
@@ -232,11 +251,24 @@ export function ExportBundleModal({ collection, onClose }: ExportBundleModalProp
         includeManifest: true,
         includePrivateProvenance,
       });
+      if (seq !== requestSeqRef.current) return;
       setResult(res);
+    } catch (err) {
+      if (seq !== requestSeqRef.current) return;
+      setIpcError(err instanceof Error ? err.message : String(err));
     } finally {
-      setExporting(false);
+      if (seq === requestSeqRef.current) {
+        setExporting(false);
+      }
     }
   };
+
+  const handleResetResult = () => {
+    setResult(null);
+    setIpcError(null);
+  };
+
+  const hasErrors = Boolean(result && result.errors.length > 0);
 
   return (
     <div
@@ -258,20 +290,55 @@ export function ExportBundleModal({ collection, onClose }: ExportBundleModalProp
 
         {result ? (
           <div className="space-y-3 text-xs">
-            <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-3 text-emerald-800 dark:border-emerald-500/35 dark:bg-emerald-500/10 dark:text-emerald-300">
-              <div className="font-semibold">打包归档完成，已打开目标目录。</div>
-              <div className="mt-1 text-[11px]">
-                成功导出 {result.exportedFiles} 个文件，跳过缺失 {result.skippedMissing} 个，并已生成{' '}
-                <code>PROVENANCE_MANIFEST.md</code> 溯源清单。
+            <div
+              className={`rounded-xl border p-3 ${
+                hasErrors
+                  ? 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200'
+                  : 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/35 dark:bg-emerald-500/10 dark:text-emerald-300'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 font-semibold">
+                {hasErrors && <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />}
+                <span>{hasErrors ? '打包完成，但部分文件或清单导出失败' : '打包归档完成。'}</span>
               </div>
+              <div className="mt-1.5 flex flex-wrap gap-3 text-[11px]">
+                <span>成功导出：{result.exportedFiles} 个</span>
+                <span>跳过缺失：{result.skippedMissing} 个</span>
+                <span>失败：{result.errors.length} 个</span>
+              </div>
+              {!hasErrors && result.manifestMarkdownPath && (
+                <div className="mt-1 text-[11px]">
+                  已生成 <code>PROVENANCE_MANIFEST.md</code> 与 <code>manifest.json</code> 溯源清单。
+                </div>
+              )}
             </div>
+
+            {hasErrors && (
+              <div className="max-h-36 overflow-y-auto rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-[11px] text-rose-700 dark:text-rose-300">
+                <div className="mb-1 font-semibold">失败原因：</div>
+                <ul className="list-disc space-y-0.5 pl-4">
+                  {result.errors.map((errText, idx) => (
+                    <li key={idx} className="break-all">
+                      {errText}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
             <div className="break-all rounded-lg bg-[var(--bg-canvas)] p-2.5 font-mono text-[10px] text-[var(--text-secondary)]">
               {result.exportRoot}
             </div>
-            <div className="flex justify-end">
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={handleResetResult}
+                className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+              >
+                <RotateCcw className="h-3.5 w-3.5" /> {hasErrors ? '重试导出' : '再次导出'}
+              </button>
               <button
                 onClick={onClose}
-                className="rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-medium text-white"
+                className="rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-400"
               >
                 完成
               </button>
@@ -280,9 +347,16 @@ export function ExportBundleModal({ collection, onClose }: ExportBundleModalProp
         ) : (
           <div className="space-y-3.5 text-xs">
             <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
-              将按本专题的虚拟目录树把散落各处的文件收集到指定文件夹（不移动原文件），同时自动附带{' '}
-              <code>PROVENANCE_MANIFEST.md</code> 记录每份文件对应的 Agent、对话标题与触发 Prompt。
+              当前将导出{onlyFinal ? '本专题中已标记「★ 终稿」的文件' : '整个专题中的所有有效成员文件'}（按虚拟目录树复制或链接，不移动原文件），同时生成{' '}
+              <code>PROVENANCE_MANIFEST.md</code> 与 <code>manifest.json</code> 记录溯源信息。
             </p>
+
+            {ipcError && (
+              <div className="flex items-start gap-2 rounded-xl border border-rose-400/50 bg-rose-50 p-2.5 text-[11px] text-rose-800 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-200">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" />
+                <div className="min-w-0 flex-1 break-all">导出失败：{ipcError}</div>
+              </div>
+            )}
 
             <div>
               <label className="mb-1 block text-[var(--text-secondary)]">导出目标目录</label>
@@ -334,7 +408,7 @@ export function ExportBundleModal({ collection, onClose }: ExportBundleModalProp
                 onClick={() => void handleExport()}
                 className="rounded-lg bg-emerald-500 px-4 py-1.5 font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
               >
-                {exporting ? '正在打包…' : '开始打包导出'}
+                {exporting ? '正在打包…' : ipcError ? '重试导出' : '开始打包导出'}
               </button>
             </div>
           </div>

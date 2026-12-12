@@ -322,4 +322,681 @@ describe('@agent-atlas/core', () => {
     const results = findArtifactVersionCandidates(target, cands);
     expect(results.map((r) => r.artifact.id).sort()).toEqual(['v1_png', 'v3_png']);
   });
+
+  it('A3: builds collections beyond 2,000 artifacts and allows repeated root adds without UNIQUE errors', () => {
+    const db = new AtlasDatabase(':memory:');
+    const now = Date.now();
+    db.upsertProject({
+      id: 'p_a3',
+      agentType: 'codex',
+      externalId: 'p_a3',
+      name: 'LargeProj',
+      rootPath: '/Users/demo/large',
+      unifiedKey: '/Users/demo/large',
+      createdAtMs: now,
+      updatedAtMs: now,
+    });
+    db.upsertSession({
+      id: 's_a3',
+      agentType: 'codex',
+      externalId: 's_a3',
+      projectId: 'p_a3',
+      parentSessionId: null,
+      title: 'Big Session',
+      preview: '',
+      cwd: '/Users/demo/large',
+      model: 'gpt-5',
+      archived: false,
+      createdAtMs: now,
+      updatedAtMs: now,
+    });
+
+    // Insert 2,001 artifacts; target item is the oldest (last in global DESC order)
+    let oldestArtId = '';
+    db.runInTransaction(() => {
+      for (let i = 0; i < 2001; i++) {
+        const ts = now - i * 1000;
+        const p = `/Users/demo/large/out_${String(i).padStart(4, '0')}.csv`;
+        const id = db.upsertArtifact({
+          id: stableId('art', p),
+          canonicalPath: p,
+          fileName: path.basename(p),
+          ext: '.csv',
+          category: 'data',
+          mimeType: 'text/csv',
+          fileSize: 64,
+          mtimeMs: ts,
+          existsOnDisk: true,
+          contentHash: '',
+          firstSeenMs: ts,
+          lastSeenMs: ts,
+        });
+        db.upsertArtifactEvent({
+          id: `ev_a3_${i}`,
+          artifactId: id,
+          sessionId: 's_a3',
+          agentType: 'codex',
+          eventType: 'created',
+          extractionTier: 'tier1_explicit',
+          confidence: 1,
+          promptSnippet: 'gen',
+          agentSummary: '',
+          commandSnippet: '',
+          occurredAtMs: ts,
+        });
+        if (i === 2000) oldestArtId = id;
+      }
+    });
+
+    const col = db.createCollection({ name: 'A3 Collection' });
+    const folder = db.createCollectionNode({ collectionId: col.id, name: '子目录' });
+
+    // Adding twice to root must not throw UNIQUE constraint failed and must preserve existing note
+    const first = db.addCollectionItem({
+      collectionId: col.id,
+      nodeId: null,
+      itemType: 'artifact',
+      refId: oldestArtId,
+      note: '首版保留备注',
+    });
+    const second = db.addCollectionItem({
+      collectionId: col.id,
+      nodeId: null,
+      itemType: 'artifact',
+      refId: oldestArtId,
+      note: '',
+    });
+    expect(second.id).toBe(first.id);
+    expect(second.note).toBe('首版保留备注');
+    expect(db.listCollectionItems(col.id).length).toBe(1);
+
+    // Same file can also be added to a subfolder separately
+    db.addCollectionItem({
+      collectionId: col.id,
+      nodeId: folder.id,
+      itemType: 'artifact',
+      refId: oldestArtId,
+      note: '子目录副本',
+    });
+    expect(db.listCollectionItems(col.id).length).toBe(2);
+
+    const colTree = db.buildTree({ mode: 'collection', collectionId: col.id });
+    const colNode = colTree.children[0];
+    expect(colNode.stats?.artifacts).toBe(2);
+    expect(colNode.children.some((n) => n.nodeType === 'artifact' && n.refId === oldestArtId)).toBe(true);
+
+    const branchPage = db.queryBranchArtifacts({
+      mode: 'collection',
+      branchKind: 'collection',
+      branchRefId: col.id,
+    });
+    expect(branchPage.totalArtifacts).toBe(1); // deduplicated across root + subfolder
+    expect(branchPage.items[0].id).toBe(oldestArtId);
+
+    db.close();
+  });
+
+  it('B1: loads full gallery pages, expands session/project overflows, deduplicates cross-session files, and respects filters', () => {
+    const db = new AtlasDatabase(':memory:');
+    const now = Date.now();
+    db.upsertProject({
+      id: 'p_b1',
+      agentType: 'codex',
+      externalId: 'p_b1',
+      name: 'OverflowProj',
+      rootPath: '/Users/demo/overflow',
+      unifiedKey: '/Users/demo/overflow',
+      createdAtMs: now,
+      updatedAtMs: now,
+    });
+
+    // Create 35 sessions; first 30 have artifacts, last 5 have none (should be skipped under strict filter)
+    // Session 0 has 25 formal CSVs + a pair of png/pdf multi-format files
+    db.runInTransaction(() => {
+      for (let s = 0; s < 35; s++) {
+        const sid = `sess_b1_${String(s).padStart(2, '0')}`;
+        db.upsertSession({
+          id: sid,
+          agentType: 'codex',
+          externalId: sid,
+          projectId: 'p_b1',
+          parentSessionId: null,
+          title: `Session ${s}`,
+          preview: '',
+          cwd: '/Users/demo/overflow',
+          model: 'gpt-5',
+          archived: false,
+          createdAtMs: now - s * 1000,
+          updatedAtMs: now - s * 1000,
+        });
+
+        if (s === 0) {
+          for (let f = 0; f < 25; f++) {
+            const p = `/Users/demo/overflow/table_${String(f).padStart(2, '0')}.csv`;
+            const aid = db.upsertArtifact({
+              id: stableId('art', p),
+              canonicalPath: p,
+              fileName: path.basename(p),
+              ext: '.csv',
+              category: 'data',
+              mimeType: 'text/csv',
+              fileSize: 128 + f,
+              mtimeMs: now - f * 100,
+              existsOnDisk: true,
+              contentHash: '',
+              firstSeenMs: now,
+              lastSeenMs: now,
+            });
+            db.upsertArtifactEvent({
+              id: `ev_b1_0_${f}`,
+              artifactId: aid,
+              sessionId: sid,
+              agentType: 'codex',
+              eventType: 'created',
+              extractionTier: 'tier1_explicit',
+              confidence: 1,
+              promptSnippet: 'csv',
+              agentSummary: '',
+              commandSnippet: '',
+              occurredAtMs: now - f * 100,
+            });
+          }
+        } else if (s < 32) {
+          // Sessions 1 and 2 share the same artifact to verify deduplication in gallery
+          const p = s <= 2 ? '/Users/demo/overflow/shared_fig.png' : `/Users/demo/overflow/sess_out_${s}.csv`;
+          const isImg = p.endsWith('.png');
+          const aid = db.upsertArtifact({
+            id: stableId('art', p),
+            canonicalPath: p,
+            fileName: path.basename(p),
+            ext: isImg ? '.png' : '.csv',
+            category: isImg ? 'image' : 'data',
+            mimeType: isImg ? 'image/png' : 'text/csv',
+            fileSize: 256,
+            mtimeMs: now - s * 500,
+            existsOnDisk: true,
+            contentHash: '',
+            firstSeenMs: now,
+            lastSeenMs: now,
+          });
+          db.upsertArtifactEvent({
+            id: `ev_b1_${s}`,
+            artifactId: aid,
+            sessionId: sid,
+            agentType: 'codex',
+            eventType: 'created',
+            extractionTier: 'tier1_explicit',
+            confidence: 1,
+            promptSnippet: 'gen',
+            agentSummary: '',
+            commandSnippet: '',
+            occurredAtMs: now - s * 500,
+          });
+        }
+      }
+      // Also add multi-format pair to verify group vs file count
+      for (const ext of ['.png', '.pdf']) {
+        const p = `/Users/demo/overflow/shared_fig${ext}`;
+        const aid = db.upsertArtifact({
+          id: stableId('art', p),
+          canonicalPath: p,
+          fileName: path.basename(p),
+          ext,
+          category: ext === '.png' ? 'image' : 'document',
+          mimeType: ext === '.png' ? 'image/png' : 'application/pdf',
+          fileSize: 512,
+          mtimeMs: now - 10,
+          existsOnDisk: true,
+          contentHash: '',
+          firstSeenMs: now,
+          lastSeenMs: now,
+        });
+        db.upsertArtifactEvent({
+          id: `ev_b1_mf_${ext}`,
+          artifactId: aid,
+          sessionId: 'sess_b1_01',
+          agentType: 'codex',
+          eventType: 'created',
+          extractionTier: 'tier1_explicit',
+          confidence: 1,
+          promptSnippet: 'fig',
+          agentSummary: '',
+          commandSnippet: '',
+          occurredAtMs: now - 10,
+        });
+      }
+    });
+    db.recomputeArtifactRoles();
+
+    const filter = {
+      mode: 'agent' as const,
+      roles: ['deliverable' as const],
+      categories: ['data' as const],
+      limitSessionsPerProject: 28,
+    };
+
+    const agentTree = db.buildTree(filter);
+    const projNode = agentTree.children.find((c) => c.agentType === 'codex')!.children[0];
+    const sess0Node = projNode.children.find((c) => c.refId === 'sess_b1_00')!;
+    expect(sess0Node.children.filter((c) => c.nodeType === 'artifact').length).toBe(18);
+    const sessOv = sess0Node.children.find((c) => c.nodeType === 'overflow')!;
+    expect(sessOv.overflow?.remaining).toBe(7);
+
+    // Load remaining 7 artifacts for session 0 -> reaches 25
+    const loadedArts = db.loadTreeOverflow({ ...sessOv.overflow!, filter });
+    expect(loadedArts.nodes.length).toBe(7);
+    expect(loadedArts.remaining).toBe(0);
+    expect(loadedArts.overflowNode).toBeNull();
+
+    // Under categories=['data'], sessions 1 & 2 (image/pdf) and empty sessions 32-34 are excluded: 30 matching sessions total
+    const projOv = projNode.children.find((c) => c.nodeType === 'overflow')!;
+    expect(projOv.overflow?.remaining).toBe(2); // 30 - 28 = 2
+    const loadedSess = db.loadTreeOverflow({ ...projOv.overflow!, filter });
+    expect(loadedSess.nodes.length).toBe(2);
+    expect(loadedSess.remaining).toBe(0);
+
+    // Unified project tree overflow & gallery query
+    const uFilter = { ...filter, mode: 'project' as const };
+    const uTree = db.buildTree(uFilter);
+    const uProjOv = uTree.children[0].children.find((c) => c.nodeType === 'overflow')!;
+    expect(uProjOv.overflow?.kind).toBe('unified_project_sessions');
+    expect(uProjOv.overflow?.remaining).toBe(2);
+    const uLoaded = db.loadTreeOverflow({ ...uProjOv.overflow!, filter: uFilter });
+    expect(uLoaded.nodes.length).toBe(2);
+
+    // Gallery query on session 0 returns all 25 CSVs directly without 18-child cap
+    const sessGallery = db.queryBranchArtifacts({
+      mode: 'agent',
+      branchKind: 'session',
+      branchRefId: 'sess_b1_00',
+      roles: ['deliverable'],
+      categories: ['data'],
+      limit: 100,
+    });
+    expect(sessGallery.totalArtifacts).toBe(25);
+    expect(sessGallery.items.length).toBe(25);
+
+    // Gallery query across project with multi-format merge: shared_fig.png + shared_fig.pdf merge into 1 group (2 files)
+    const projGallery = db.queryBranchArtifacts({
+      mode: 'agent',
+      branchKind: 'project',
+      branchRefId: 'p_b1',
+      roles: ['deliverable'],
+      categories: ['image', 'document', 'data'],
+      mergeMultiFormat: true,
+      limit: 100,
+    });
+    // 25 CSVs in sess0 + 29 CSVs in sess3..31 + shared_fig.png + shared_fig.pdf = 56 unique files, 55 groups
+    expect(projGallery.totalArtifacts).toBe(56);
+    expect(projGallery.totalGroups).toBe(55);
+
+    db.close();
+  });
+
+  it('B2: filters before LIMIT, deduplicates by artifact_id, escapes % and _, and fills up to 50 unique results', () => {
+    const db = new AtlasDatabase(':memory:');
+    const now = Date.now();
+    db.upsertProject({
+      id: 'p_b2',
+      agentType: 'codex',
+      externalId: 'p_b2',
+      name: 'SearchProj',
+      rootPath: '/Users/demo/search',
+      unifiedKey: '/Users/demo/search',
+      createdAtMs: now,
+      updatedAtMs: now,
+    });
+    db.upsertSession({
+      id: 's_b2',
+      agentType: 'codex',
+      externalId: 's_b2',
+      projectId: 'p_b2',
+      parentSessionId: null,
+      title: 'Search Session',
+      preview: '',
+      cwd: '/Users/demo/search',
+      model: 'gpt-5',
+      archived: false,
+      createdAtMs: now,
+      updatedAtMs: now,
+    });
+
+    // Old PDF whose note contains "早期研究结果" (older than 400 newer images)
+    const oldPdfId = db.upsertArtifact({
+      id: stableId('art', '/Users/demo/search/legacy_report.pdf'),
+      canonicalPath: '/Users/demo/search/legacy_report.pdf',
+      fileName: 'legacy_report.pdf',
+      ext: '.pdf',
+      category: 'document',
+      mimeType: 'application/pdf',
+      fileSize: 100,
+      mtimeMs: now - 900_000,
+      existsOnDisk: true,
+      contentHash: '',
+      userNote: '早期研究结果归档',
+      firstSeenMs: now - 900_000,
+      lastSeenMs: now - 900_000,
+    });
+    // Add multiple events with different prompts to verify no duplicates in short-word LIKE search
+    for (let e = 0; e < 3; e++) {
+      db.upsertArtifactEvent({
+        id: `ev_b2_pdf_${e}`,
+        artifactId: oldPdfId,
+        sessionId: 's_b2',
+        agentType: 'codex',
+        eventType: 'created',
+        extractionTier: 'tier1_explicit',
+        confidence: 1,
+        promptSnippet: `研究第 ${e} 轮输出`,
+        agentSummary: '',
+        commandSnippet: '',
+        occurredAtMs: now - 900_000 + e,
+      });
+    }
+
+    // 400 newer images containing "研究结果" + 60 docs with literal 100%_test vs 100ABtest
+    db.runInTransaction(() => {
+      for (let i = 0; i < 400; i++) {
+        const p = `/Users/demo/search/研究结果_${i}.png`;
+        const id = db.upsertArtifact({
+          id: stableId('art', p),
+          canonicalPath: p,
+          fileName: path.basename(p),
+          ext: '.png',
+          category: 'image',
+          mimeType: 'image/png',
+          fileSize: 50,
+          mtimeMs: now - i,
+          existsOnDisk: true,
+          contentHash: '',
+          firstSeenMs: now - i,
+          lastSeenMs: now - i,
+        });
+        db.upsertArtifactEvent({
+          id: `ev_b2_img_${i}`,
+          artifactId: id,
+          sessionId: 's_b2',
+          agentType: 'codex',
+          eventType: 'generated_image',
+          extractionTier: 'tier1_explicit',
+          confidence: 1,
+          promptSnippet: '生成图表',
+          agentSummary: '',
+          commandSnippet: '',
+          occurredAtMs: now - i,
+        });
+      }
+      for (let d = 0; d < 55; d++) {
+        const p = `/Users/demo/search/doc_batch_${d}.md`;
+        const id = db.upsertArtifact({
+          id: stableId('art', p),
+          canonicalPath: p,
+          fileName: path.basename(p),
+          ext: '.md',
+          category: 'document',
+          mimeType: 'text/markdown',
+          fileSize: 50,
+          mtimeMs: now - 10_000 - d,
+          existsOnDisk: true,
+          contentHash: '',
+          userNote: d === 0 ? '包含 100%_val 标记' : '包含 100ABval 对比',
+          firstSeenMs: now - 10_000 - d,
+          lastSeenMs: now - 10_000 - d,
+        });
+        db.upsertArtifactEvent({
+          id: `ev_b2_doc_${d}`,
+          artifactId: id,
+          sessionId: 's_b2',
+          agentType: 'codex',
+          eventType: 'created',
+          extractionTier: 'tier1_explicit',
+          confidence: 1,
+          promptSnippet: 'doc_batch',
+          agentSummary: '',
+          commandSnippet: '',
+          occurredAtMs: now - 10_000 - d,
+        });
+      }
+    });
+    db.rebuildSearchIndex();
+
+    // Both 2-char LIKE ("研究") and 4-char FTS5 ("研究结果") under document category must return legacy_report.pdf once
+    const likeHits = db.searchArtifacts('研究', { categories: ['document'] });
+    expect(likeHits.map((h) => h.artifact.id)).toEqual([oldPdfId]);
+
+    const ftsHits = db.searchArtifacts('研究结果', { categories: ['document'] });
+    expect(ftsHits.map((h) => h.artifact.id)).toEqual([oldPdfId]);
+
+    // Empty query + category filter returns full 50 unique documents
+    const emptyBrowse = db.searchArtifacts('', { categories: ['document'], limit: 50 });
+    expect(emptyBrowse.length).toBe(50);
+    expect(new Set(emptyBrowse.map((h) => h.artifact.id)).size).toBe(50);
+
+    // Literal % and _ must NOT act as SQL LIKE wildcards
+    const wildcardHits = db.searchArtifacts('100%_val', { categories: ['document'] });
+    expect(wildcardHits.length).toBe(1);
+    expect(wildcardHits[0].artifact.fileName).toBe('doc_batch_0.md');
+
+    // Enabled agent filtering
+    expect(db.searchArtifacts('研究结果', { categories: ['document'], enabledAgents: ['workbuddy'] })).toEqual([]);
+    expect(db.searchArtifacts('研究结果', { categories: ['document'], enabledAgents: ['codex'] }).length).toBe(1);
+
+    db.close();
+  });
+
+  it('C3/C4/D2: safely relocates with path aliases, tracks disk state without reading cloud placeholders, and maps FTS5 rowids', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-c3c4d2-'));
+    try {
+      const db = new AtlasDatabase(':memory:');
+      const now = Date.now();
+      db.upsertProject({
+        id: 'p_c',
+        agentType: 'codex',
+        externalId: 'p_c',
+        name: 'RelocProj',
+        rootPath: tmpDir,
+        unifiedKey: tmpDir,
+        createdAtMs: now,
+        updatedAtMs: now,
+      });
+      db.upsertSession({
+        id: 's_c',
+        agentType: 'codex',
+        externalId: 's_c',
+        projectId: 'p_c',
+        parentSessionId: null,
+        title: 'Reloc Session',
+        preview: '',
+        cwd: tmpDir,
+        model: 'gpt-5',
+        archived: false,
+        createdAtMs: now,
+        updatedAtMs: now,
+      });
+
+      const oldPath = path.join(tmpDir, 'old_name.csv');
+      const newPath = path.join(tmpDir, 'moved_name.csv');
+      fs.writeFileSync(oldPath, 'a,b\n1,2\n');
+
+      const artId = db.upsertArtifact({
+        id: stableId('art', oldPath),
+        canonicalPath: oldPath,
+        fileName: 'old_name.csv',
+        ext: '.csv',
+        category: 'data',
+        mimeType: 'text/csv',
+        fileSize: 8,
+        mtimeMs: now,
+        existsOnDisk: true,
+        contentHash: 'orig-hash',
+        firstSeenMs: now,
+        lastSeenMs: now,
+      });
+      db.upsertArtifactEvent({
+        id: 'ev_reloc_1',
+        artifactId: artId,
+        sessionId: 's_c',
+        agentType: 'codex',
+        eventType: 'created',
+        extractionTier: 'tier1_explicit',
+        confidence: 1,
+        promptSnippet: 'old prompt word',
+        agentSummary: '',
+        commandSnippet: '',
+        occurredAtMs: now,
+      });
+      db.updateArtifactMeta(artId, { statusFlag: 'final', userNote: '重要旧词ALPHA' });
+      const col = db.createCollection({ name: 'RelocCol' });
+      db.addCollectionItem({ collectionId: col.id, itemType: 'artifact', refId: artId });
+
+      // Collision artifact already indexed at newPath
+      fs.renameSync(oldPath, newPath);
+      const colArtId = db.upsertArtifact({
+        id: stableId('art', newPath),
+        canonicalPath: newPath,
+        fileName: 'moved_name.csv',
+        ext: '.csv',
+        category: 'data',
+        mimeType: 'text/csv',
+        fileSize: 8,
+        mtimeMs: now,
+        existsOnDisk: true,
+        contentHash: '',
+        firstSeenMs: now,
+        lastSeenMs: now,
+      });
+      db.upsertArtifactEvent({
+        id: 'ev_reloc_2',
+        artifactId: colArtId,
+        sessionId: 's_c',
+        agentType: 'codex',
+        eventType: 'modified',
+        extractionTier: 'tier1_explicit',
+        confidence: 1,
+        promptSnippet: 'new prompt word',
+        agentSummary: '',
+        commandSnippet: '',
+        occurredAtMs: now + 100,
+      });
+
+      // Relocate must merge collision safely, preserve star/note/collection, and register oldPath alias
+      const relocated = db.relocateArtifact(artId, newPath, { exists: true, fileSize: 8, mtimeMs: now + 100, contentHash: 'new-h' });
+      expect(relocated?.id).toBe(artId);
+      expect(relocated?.statusFlag).toBe('final');
+      expect(relocated?.userNote).toBe('重要旧词ALPHA');
+      expect(db.getArtifactByPath(newPath)?.id).toBe(artId);
+      expect(db.getArtifactByAlias(oldPath)?.id).toBe(artId);
+      expect(db.getArtifactProvenance(artId)?.events.length).toBe(2);
+      expect(db.getArtifactProvenance(artId)?.collections.length).toBe(1);
+
+      // FTS5 rowid mapping: old path/word replaced, new path searchable without duplicates
+      expect(db.searchArtifacts('old_name.csv').length).toBe(0);
+      expect(db.searchArtifacts('moved_name.csv').length).toBe(1);
+      db.updateArtifactMeta(artId, { userNote: '新词BETA' });
+      expect(db.searchArtifacts('旧词ALPHA').length).toBe(0);
+      expect(db.searchArtifacts('新词BETA').length).toBe(1);
+
+      // C4: delete, recover, and overwrite in-place
+      fs.unlinkSync(newPath);
+      expect(db.refreshArtifactsDiskStatus([artId])).toEqual([artId]);
+      expect(db.getArtifactById(artId)?.existsOnDisk).toBe(false);
+      // No-op recheck produces 0 updates
+      expect(db.refreshArtifactsDiskStatus([artId])).toEqual([]);
+
+      fs.writeFileSync(newPath, 'a,b,c\n1,2,3\n4,5,6\n');
+      expect(db.refreshArtifactsDiskStatus([artId])).toEqual([artId]);
+      expect(db.getArtifactById(artId)?.existsOnDisk).toBe(true);
+      expect(db.getArtifactById(artId)?.fileSize).toBe(18);
+
+      // In-place overwrite with different size/mtime clears stale contentHash
+      db.updateArtifactMeta(artId, { contentHash: 'stale-hash' });
+      fs.writeFileSync(newPath, 'changed-content-length');
+      expect(db.refreshArtifactsDiskStatus([artId])).toEqual([artId]);
+      expect(db.getArtifactById(artId)?.contentHash).toBe('');
+
+      db.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('D2: incremental FTS5 rebuild via docid rowid mapping is fast and accurate at 5,000 artifacts', () => {
+    const db = new AtlasDatabase(':memory:');
+    const now = Date.now();
+    const ids: string[] = [];
+
+    db.runInTransaction(() => {
+      for (let i = 0; i < 5000; i++) {
+        const p = `/Users/demo/perf/file_${i}.csv`;
+        const id = db.upsertArtifact({
+          id: stableId('art', p),
+          canonicalPath: p,
+          fileName: `file_${i}.csv`,
+          ext: '.csv',
+          category: 'data',
+          mimeType: 'text/csv',
+          fileSize: 100,
+          mtimeMs: now - i,
+          existsOnDisk: true,
+          contentHash: '',
+          userNote: `初始词条_${String(i).padStart(4, '0')}_tag`,
+          firstSeenMs: now,
+          lastSeenMs: now,
+        });
+        ids.push(id);
+      }
+    });
+    db.rebuildSearchIndex();
+
+    const subset = ids.slice(0, 500);
+    db.runInTransaction(() => {
+      const upd = db.db.prepare('UPDATE artifacts SET user_note = ? WHERE id = ?');
+      for (let i = 0; i < subset.length; i++) {
+        upd.run(`替换词条_${String(i).padStart(4, '0')}_tag`, subset[i]);
+      }
+    });
+
+    const t0 = performance.now();
+    db.rebuildSearchIndex(subset);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(1500);
+
+    expect(db.searchArtifacts('初始词条_0042_tag', { producedOnly: false }).length).toBe(0);
+    expect(db.searchArtifacts('替换词条_0042_tag', { producedOnly: false }).length).toBe(1);
+    expect(db.searchArtifacts('初始词条_0999_tag', { producedOnly: false }).length).toBe(1);
+
+    db.close();
+  });
+});
+
+it('ignores malformed file URLs without aborting an import', () => {
+  expect(normalizeFilePath('file:///bad%ZZname.csv')).toBeNull();
+});
+
+it('cycles disk checks beyond recent files and clears stale fingerprints after recovery', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-cycle-'));
+  const db = new AtlasDatabase(':memory:');
+  try {
+    for (let n = 0; n < 10; n++) {
+      const fileName = n + '.csv';
+      db.upsertArtifact({
+        id: String(n), canonicalPath: path.join(root, fileName), fileName,
+        ext: '.csv', category: 'data', mimeType: 'text/csv', fileSize: 1,
+        mtimeMs: 100, existsOnDisk: true, contentHash: 'old', firstSeenMs: 1, lastSeenMs: n + 1,
+      });
+    }
+    const changed = new Set<string>();
+    for (let turn = 0; turn < 10; turn++) {
+      const ids = db.refreshArtifactsDiskStatus(undefined, { limit: 4 });
+      expect(ids.length).toBeLessThanOrEqual(4);
+      ids.forEach(id => changed.add(id));
+    }
+    expect(changed.size).toBe(10);
+    fs.writeFileSync(path.join(root, '1.csv'), 'restored');
+    db.refreshArtifactsDiskStatus(['1']);
+    expect(db.getArtifactById('1')).toMatchObject({ existsOnDisk: true, contentHash: '' });
+  } finally {
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

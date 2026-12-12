@@ -192,6 +192,13 @@ export interface TreeNodeDTO {
   agentType?: AgentType;
   agents?: AgentType[];
   refId?: string;
+  overflow?: {
+    kind: 'session_artifacts' | 'project_sessions' | 'unified_project_sessions';
+    refId: string;
+    offset: number;
+    remaining: number;
+    agentType?: AgentType;
+  };
   artifact?: ArtifactWithContext;
   session?: SessionRecord & { artifactCount: number; deliverableCount: number; canOpenChat: boolean };
   project?: {
@@ -210,6 +217,72 @@ export interface TreeNodeDTO {
     deliverables?: number;
   };
   children: TreeNodeDTO[];
+}
+
+export type BranchKind =
+  | 'root'
+  | 'agent'
+  | 'project'
+  | 'unified_project'
+  | 'session'
+  | 'collection'
+  | 'folder';
+
+export interface BranchArtifactsQueryOptions extends TreeFilterOptions {
+  branchKind: BranchKind;
+  branchRefId?: string;
+  branchAgentType?: AgentType;
+  branchCollectionId?: string;
+  sortBy?: 'time' | 'name' | 'size';
+  sortDir?: 'asc' | 'desc';
+  mergeMultiFormat?: boolean;
+  offset?: number;
+  limit?: number;
+  ensureArtifactId?: string;
+}
+
+export interface BranchArtifactGroupDTO {
+  key: string;
+  primary: ArtifactWithContext;
+  variants: ArtifactWithContext[];
+}
+
+export interface BranchArtifactsPageDTO {
+  items: ArtifactWithContext[];
+  groups: BranchArtifactGroupDTO[];
+  totalArtifacts: number;
+  totalGroups: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+}
+
+export interface TreeOverflowRequest {
+  kind: 'session_artifacts' | 'project_sessions' | 'unified_project_sessions';
+  refId: string;
+  offset: number;
+  limit?: number;
+  agentType?: AgentType;
+  filter: TreeFilterOptions;
+}
+
+export interface TreeOverflowResultDTO {
+  nodes: TreeNodeDTO[];
+  nextOffset: number;
+  remaining: number;
+  overflowNode: TreeNodeDTO | null;
+}
+
+export interface ExportArtifactBundleItem {
+  artifact: ArtifactRecord;
+  events: Array<{
+    agentType: AgentType;
+    projectName: string;
+    sessionTitle: string;
+    occurredAtMs: number;
+    promptSnippet: string;
+    commandSnippet: string;
+  }>;
 }
 
 export interface ProvenanceEventDetail {
@@ -284,6 +357,7 @@ export interface SyncProgressEvent {
   total?: number;
   hasChanges?: boolean;
   stats?: Record<AgentType, AgentSyncStats>;
+  failedAgents?: Array<{ agentType: AgentType; error: string; errorCount?: number }>;
 }
 
 export interface AgentSyncStats {
@@ -295,6 +369,8 @@ export interface AgentSyncStats {
   eventsIndexed: number;
   durationMs: number;
   error?: string;
+  errorCount?: number;
+  scannedSessions?: number;
 }
 
 export interface OverviewStatsDTO {

@@ -4,7 +4,9 @@ directories:
   output: release
 electronDist: node_modules/electron/dist
 files:
-  - dist/**/*
+  - dist/electron/main.mjs
+  - dist/electron/preload.cjs
+  - dist/renderer/**/*
   - package.json
   - "!node_modules/**/*"
 mac:

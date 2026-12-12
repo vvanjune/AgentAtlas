@@ -84,6 +84,7 @@ export class SyncManager {
             artifactsIndexed: counters.artifacts,
             eventsIndexed: counters.events,
             durationMs: 0,
+            errorCount: 1,
             error: err instanceof Error ? err.message : String(err),
           };
         }
@@ -99,8 +100,12 @@ export class SyncManager {
       const bfStats = runManifestAndHistoricalBackfill(this.db, backfillRecorder, { forceFull: options?.forceFull });
       for (const id of bfStats.removedBatchArtifactIds) touchedArtifactIds.add(id);
 
+      // Lightweight disk existence/mtime/size recheck for recent & delivery-batch artifacts (never downloads cloud placeholders)
+      const diskChangedIds = this.db.refreshArtifactsDiskStatus(undefined, { limit: 300 });
+      for (const id of diskChangedIds) touchedArtifactIds.add(id);
+
       const hasSessionChanges = Object.values(results).some(
-        (s) => s.sessionsIndexed > 0 || s.artifactsIndexed > 0 || s.eventsIndexed > 0
+        (s) => s.projectsIndexed > 0 || s.sessionsIndexed > 0 || s.artifactsIndexed > 0 || s.eventsIndexed > 0
       );
       const hasChanges =
         Boolean(options?.forceFull) ||
@@ -109,13 +114,18 @@ export class SyncManager {
         bfStats.historicalItemsRecovered > 0 ||
         hasSessionChanges;
 
-      if (hasChanges) {
-        // Recompute canonical artifact roles, reasonCodes, and multi-format visual groupIds
+      if (options?.forceFull) {
         options?.onProgress?.({
           phase: 'scanning',
-          message: '正在计算文件用途角色与多格式聚合分组…',
+          message: '正在全量重算文件用途角色与多格式聚合分组…',
         });
         this.db.recomputeArtifactRoles();
+      } else if (touchedArtifactIds.size > 0) {
+        options?.onProgress?.({
+          phase: 'scanning',
+          message: `正在增量更新文件用途角色 (${touchedArtifactIds.size} 个文件)…`,
+        });
+        this.db.recomputeArtifactRoles(Array.from(touchedArtifactIds));
       }
 
       if (touchedArtifactIds.size > 0 || options?.forceFull) {
@@ -130,12 +140,43 @@ export class SyncManager {
         }
       }
 
-      options?.onProgress?.({
-        phase: 'completed',
-        message: hasChanges ? `同步完成，本次更新 ${touchedArtifactIds.size} 个文件索引` : '本地索引已是最新',
-        hasChanges,
-        stats: results,
-      });
+      const failedAgents: Array<{ agentType: AgentType; error: string; errorCount?: number }> = [];
+      const anyAvailable = Object.values(results).some((s) => s.available);
+      for (const stat of Object.values(results)) {
+        if ((stat.errorCount ?? 0) > 0 || (stat.available && stat.error)) {
+          failedAgents.push({
+            agentType: stat.agentType,
+            error: stat.error || '部分记录同步异常',
+            errorCount: stat.errorCount ?? 1,
+          });
+        } else if (!anyAvailable && stat.error) {
+          failedAgents.push({
+            agentType: stat.agentType,
+            error: stat.error,
+            errorCount: 1,
+          });
+        }
+      }
+
+      if (failedAgents.length > 0) {
+        const summaryText = failedAgents
+          .map((f) => `${f.agentType}${f.errorCount && f.errorCount > 1 ? `(${f.errorCount}项)` : ''}: ${f.error}`)
+          .join('；');
+        options?.onProgress?.({
+          phase: 'error',
+          message: `同步部分失败（${summaryText}）`,
+          hasChanges,
+          stats: results,
+          failedAgents,
+        });
+      } else {
+        options?.onProgress?.({
+          phase: 'completed',
+          message: hasChanges ? `同步完成，本次更新 ${touchedArtifactIds.size} 个文件索引` : '本地索引已是最新',
+          hasChanges,
+          stats: results,
+        });
+      }
 
       return results;
     } finally {

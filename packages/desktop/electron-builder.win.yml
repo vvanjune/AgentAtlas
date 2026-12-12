@@ -1,0 +1,12 @@
+extends: ./electron-builder.yml
+beforeBuild: ./scripts/bundled-dependencies.cjs
+win:
+  target:
+    - target: zip
+      arch: x64
+  artifactName: ${productName}-${version}-windows-${arch}.${ext}
+  signAndEditExecutable: false
+afterPack: ./scripts/brand-windows.cjs
+extraFiles:
+  - from: scripts/Windows-README.txt
+    to: Windows-README.txt

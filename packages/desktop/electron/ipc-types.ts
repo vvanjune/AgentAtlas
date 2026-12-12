@@ -6,6 +6,8 @@ import type {
   ArtifactRole,
   ArtifactStatus,
   ArtifactWithContext,
+  BranchArtifactsPageDTO,
+  BranchArtifactsQueryOptions,
   CollectionItemRecord,
   CollectionNodeRecord,
   CollectionRecord,
@@ -20,6 +22,8 @@ import type {
   TreeFilterOptions,
   TreeMode,
   TreeNodeDTO,
+  TreeOverflowRequest,
+  TreeOverflowResultDTO,
 } from '@agent-atlas/core';
 
 export type ThemePreference = 'dark' | 'light' | 'system';
@@ -69,6 +73,8 @@ export interface AtlasDesktopApi {
   openAtlasDataDir: () => Promise<boolean>;
 
   getTree: (options: TreeFilterOptions) => Promise<TreeNodeDTO>;
+  loadTreeOverflow: (req: TreeOverflowRequest) => Promise<TreeOverflowResultDTO>;
+  queryBranchArtifacts: (options: BranchArtifactsQueryOptions) => Promise<BranchArtifactsPageDTO>;
   getArtifacts: (options?: {
     agentType?: AgentType;
     sessionId?: string;

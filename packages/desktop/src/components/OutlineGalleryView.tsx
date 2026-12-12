@@ -23,7 +23,13 @@ import {
   MessageSquare,
   Star,
 } from 'lucide-react';
-import type { ArtifactWithContext, TreeNodeDTO } from '@agent-atlas/core';
+import type {
+  ArtifactWithContext,
+  BranchArtifactGroupDTO,
+  BranchKind,
+  TreeFilterOptions,
+  TreeNodeDTO,
+} from '@agent-atlas/core';
 import {
   AGENT_META,
   CATEGORY_LABELS,
@@ -40,6 +46,8 @@ import { OriginalChatActions } from './OriginalChatActions';
 
 interface OutlineGalleryViewProps {
   tree: TreeNodeDTO | null;
+  treeFilterOptions?: TreeFilterOptions;
+  dataVersion?: number;
   selectedArtifactId: string | null;
   selectedArtifactSessionIds?: string[];
   autoRevealOutlineSession?: boolean;
@@ -49,6 +57,7 @@ interface OutlineGalleryViewProps {
   onOutlineWidthChange?: (width: number) => void;
   canExitFocus?: boolean;
   onExitFocus?: () => void;
+  onLoadOverflow?: (parentNodeId: string, overflowNode: TreeNodeDTO) => Promise<void> | void;
   onClickArtifact: (artifact: ArtifactWithContext, evt: React.MouseEvent) => void;
   onContextMenuArtifact: (artifact: ArtifactWithContext, evt: React.MouseEvent) => void;
   onHoverArtifact: (artifactId: string | null) => void;
@@ -255,7 +264,7 @@ const ArtifactGalleryCard = React.memo(function ArtifactGalleryCard({
         <div className="absolute right-2 top-2 flex items-center gap-1 opacity-90 transition-opacity group-hover:opacity-100">
           {activeVariant.existsOnDisk && (
             <button
-              title="Quick Look 预览 (空格)"
+              title={window.atlasApi.platform === 'win32' ? '系统预览 (空格)' : 'Quick Look 预览 (空格)'}
               onClick={(e) => {
                 e.stopPropagation();
                 onQuickLook(activeVariant.id);
@@ -369,6 +378,8 @@ function getNodeTimestamp(n: TreeNodeDTO): number {
 
 export function OutlineGalleryView({
   tree,
+  treeFilterOptions,
+  dataVersion = 0,
   selectedArtifactId,
   selectedArtifactSessionIds,
   autoRevealOutlineSession = true,
@@ -378,6 +389,7 @@ export function OutlineGalleryView({
   onOutlineWidthChange,
   canExitFocus = false,
   onExitFocus,
+  onLoadOverflow,
   onClickArtifact,
   onContextMenuArtifact,
   onHoverArtifact,
@@ -527,8 +539,110 @@ export function OutlineGalleryView({
 
   const deferredSelectedBranch = useDeferredValue(selectedBranch);
 
-  const galleryArtifacts = useMemo(() => {
-    if (!deferredSelectedBranch) return [];
+  const useRemoteBranchQuery = Boolean(treeFilterOptions && typeof window !== 'undefined' && window.atlasApi?.queryBranchArtifacts);
+  const [remoteState, setRemoteState] = useState<{
+    groups: BranchArtifactGroupDTO[];
+    totalArtifacts: number;
+    totalGroups: number;
+    hasMore: boolean;
+  } | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadingOverflowIds, setLoadingOverflowIds] = useState<Record<string, boolean>>({});
+  const querySeqRef = useRef(0);
+  // A global search hit may never belong to the active branch.
+  const requestedSelection = useRef<string | null>(null);
+
+  const branchQueryTarget = useMemo<{
+    branchKind: BranchKind;
+    branchRefId?: string;
+    branchAgentType?: TreeNodeDTO['agentType'];
+    branchCollectionId?: string;
+  } | null>(() => {
+    if (!deferredSelectedBranch) return null;
+    const node = deferredSelectedBranch;
+    if (node.nodeType === 'root') {
+      return { branchKind: 'root' };
+    }
+    if (node.nodeType === 'agent') {
+      return { branchKind: 'agent', branchAgentType: node.agentType };
+    }
+    if (node.nodeType === 'project') {
+      return {
+        branchKind: node.id.startsWith('uproj_') ? 'unified_project' : 'project',
+        branchRefId: node.refId,
+      };
+    }
+    if (node.nodeType === 'session') {
+      return { branchKind: 'session', branchRefId: node.refId };
+    }
+    if (node.nodeType === 'collection') {
+      return { branchKind: 'collection', branchRefId: node.refId };
+    }
+    if (node.nodeType === 'folder') {
+      let colId: string | undefined;
+      if (tree) {
+        const findCol = (cur: TreeNodeDTO, currentColId?: string): string | undefined => {
+          const nextCol = cur.nodeType === 'collection' ? cur.refId : currentColId;
+          if (cur.id === node.id) return nextCol;
+          for (const ch of cur.children) {
+            const hit = findCol(ch, nextCol);
+            if (hit) return hit;
+          }
+          return undefined;
+        };
+        colId = findCol(tree);
+      }
+      return { branchKind: 'folder', branchRefId: node.refId, branchCollectionId: colId };
+    }
+    return { branchKind: 'root' };
+  }, [deferredSelectedBranch, tree]);
+
+  // Initial / filter-reset remote branch query (independent of truncated tree)
+  useEffect(() => {
+    if (!useRemoteBranchQuery || !treeFilterOptions || !branchQueryTarget) {
+      setRemoteState(null);
+      return;
+    }
+    const seq = ++querySeqRef.current;
+    requestedSelection.current = selectedArtifactIdRef.current;
+    setLoadingMore(false);
+    if (galleryScrollRef.current) galleryScrollRef.current.scrollTop = 0;
+
+    void window.atlasApi
+      .queryBranchArtifacts({
+        ...treeFilterOptions,
+        branchKind: branchQueryTarget.branchKind,
+        branchRefId: branchQueryTarget.branchRefId,
+        branchAgentType: branchQueryTarget.branchAgentType,
+        branchCollectionId: branchQueryTarget.branchCollectionId,
+        sortBy,
+        sortDir,
+        mergeMultiFormat,
+        offset: 0,
+        limit: 60,
+        ensureArtifactId: selectedArtifactIdRef.current ?? undefined,
+      })
+      .then((page) => {
+        if (seq !== querySeqRef.current) return;
+        setRemoteState({
+          groups: page.groups,
+          totalArtifacts: page.totalArtifacts,
+          totalGroups: page.totalGroups,
+          hasMore: page.hasMore,
+        });
+      });
+  }, [
+    useRemoteBranchQuery,
+    treeFilterOptions,
+    branchQueryTarget,
+    sortBy,
+    sortDir,
+    mergeMultiFormat,
+    dataVersion,
+  ]);
+
+  const localGalleryArtifacts = useMemo(() => {
+    if (useRemoteBranchQuery || !deferredSelectedBranch) return [];
     const list = collectArtifactsUnder(deferredSelectedBranch);
     const dirMul = sortDir === 'asc' ? 1 : -1;
     return [...list].sort((a, b) => {
@@ -542,45 +656,170 @@ export function OutlineGalleryView({
       const tb = getArtifactDisplayTimeMs(b);
       return (ta - tb) * dirMul || zhCollator.compare(a.fileName, b.fileName);
     });
-  }, [deferredSelectedBranch, sortBy, sortDir]);
+  }, [useRemoteBranchQuery, deferredSelectedBranch, sortBy, sortDir]);
 
-  const galleryEntries = useMemo(() => {
-    return groupGalleryArtifacts(galleryArtifacts, mergeMultiFormat);
-  }, [galleryArtifacts, mergeMultiFormat]);
+  const localGalleryEntries = useMemo(() => {
+    if (useRemoteBranchQuery) return [];
+    return groupGalleryArtifacts(localGalleryArtifacts, mergeMultiFormat);
+  }, [useRemoteBranchQuery, localGalleryArtifacts, mergeMultiFormat]);
 
-  // Reset incremental render window when branch / sort / grouping changes
+  const galleryEntries: GalleryEntry[] = useRemoteBranchQuery
+    ? (remoteState?.groups ?? [])
+    : localGalleryEntries;
+  const totalArtifactCount = useRemoteBranchQuery
+    ? (remoteState?.totalArtifacts ?? 0)
+    : localGalleryArtifacts.length;
+  const totalGroupCount = useRemoteBranchQuery
+    ? (remoteState?.totalGroups ?? 0)
+    : localGalleryEntries.length;
+
+  // Reset incremental render window when branch / sort / grouping changes in fallback local mode
   useEffect(() => {
+    if (useRemoteBranchQuery) return;
     setVisibleCount(60);
     if (galleryScrollRef.current) galleryScrollRef.current.scrollTop = 0;
-  }, [deferredSelectedBranch?.id, sortBy, sortDir, mergeMultiFormat]);
+  }, [useRemoteBranchQuery, deferredSelectedBranch?.id, sortBy, sortDir, mergeMultiFormat]);
 
-  // Ensure selected artifact (e.g. picked from Cmd+K search) is within rendered window before centering
+  // Ensure selected artifact (e.g. picked from Cmd+K search) is loaded and within rendered window
   useEffect(() => {
-    if (!selectedArtifactId) return;
-    const idx = galleryEntries.findIndex((e) => e.variants.some((v) => v.id === selectedArtifactId));
-    if (idx >= visibleCount) {
-      setVisibleCount(idx + 30);
+    if (!selectedArtifactId) {
+      requestedSelection.current = null;
+      return;
     }
-  }, [selectedArtifactId, galleryEntries, visibleCount]);
+    const idx = galleryEntries.findIndex((e) => e.variants.some((v) => v.id === selectedArtifactId));
+    if (idx >= 0) {
+      if (!useRemoteBranchQuery && idx >= visibleCount) {
+        setVisibleCount(idx + 30);
+      }
+      return;
+    }
+    if (useRemoteBranchQuery && remoteState?.hasMore && treeFilterOptions && branchQueryTarget) {
+      if (requestedSelection.current === selectedArtifactId) return;
+      requestedSelection.current = selectedArtifactId;
+      setLoadingMore(false);
+      const seq = ++querySeqRef.current;
+      void window.atlasApi
+        .queryBranchArtifacts({
+          ...treeFilterOptions,
+          branchKind: branchQueryTarget.branchKind,
+          branchRefId: branchQueryTarget.branchRefId,
+          branchAgentType: branchQueryTarget.branchAgentType,
+          branchCollectionId: branchQueryTarget.branchCollectionId,
+          sortBy,
+          sortDir,
+          mergeMultiFormat,
+          offset: 0,
+          limit: Math.max(60, remoteState.groups.length),
+          ensureArtifactId: selectedArtifactId,
+        })
+        .then((page) => {
+          if (seq !== querySeqRef.current) return;
+          setRemoteState({
+            groups: page.groups,
+            totalArtifacts: page.totalArtifacts,
+            totalGroups: page.totalGroups,
+            hasMore: page.hasMore,
+          });
+          if (pendingCenterOnOpenRef.current) {
+            requestAnimationFrame(() => centerSelectedCard('instant'));
+          }
+        });
+    }
+  }, [
+    selectedArtifactId,
+    galleryEntries,
+    visibleCount,
+    useRemoteBranchQuery,
+    remoteState?.hasMore,
+    remoteState?.groups.length,
+    treeFilterOptions,
+    branchQueryTarget,
+    sortBy,
+    sortDir,
+    mergeMultiFormat,
+  ]);
+
+  const canLoadMore = useRemoteBranchQuery
+    ? Boolean(remoteState?.hasMore)
+    : visibleCount < galleryEntries.length;
 
   // Seamless infinite scroll appending 60 cards ahead of viewport (rootMargin 700px)
   useEffect(() => {
     const sentinel = loadMoreRef.current;
     const root = galleryScrollRef.current;
-    if (!sentinel || !root || visibleCount >= galleryEntries.length) return;
+    if (!sentinel || !root || !canLoadMore) return;
     const io = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
+        if (!entries.some((e) => e.isIntersecting)) return;
+        if (!useRemoteBranchQuery) {
           setVisibleCount((prev) => Math.min(galleryEntries.length, prev + 60));
+          return;
         }
+        if (loadingMore || !remoteState?.hasMore || !treeFilterOptions || !branchQueryTarget) return;
+        const seq = querySeqRef.current;
+        setLoadingMore(true);
+        void window.atlasApi
+          .queryBranchArtifacts({
+            ...treeFilterOptions,
+            branchKind: branchQueryTarget.branchKind,
+            branchRefId: branchQueryTarget.branchRefId,
+            branchAgentType: branchQueryTarget.branchAgentType,
+            branchCollectionId: branchQueryTarget.branchCollectionId,
+            sortBy,
+            sortDir,
+            mergeMultiFormat,
+            offset: remoteState.groups.length,
+            limit: 60,
+          })
+          .then((page) => {
+            if (seq !== querySeqRef.current) return;
+            setRemoteState((prev) => {
+              if (!prev) return prev;
+              const seenKeys = new Set(prev.groups.map((g) => g.key));
+              const merged = [...prev.groups];
+              for (const g of page.groups) {
+                if (!seenKeys.has(g.key)) {
+                  seenKeys.add(g.key);
+                  merged.push(g);
+                }
+              }
+              return {
+                groups: merged,
+                totalArtifacts: page.totalArtifacts,
+                totalGroups: page.totalGroups,
+                hasMore: page.hasMore,
+              };
+            });
+          })
+          .finally(() => {
+            if (seq === querySeqRef.current) {
+              setLoadingMore(false);
+            }
+          });
       },
       { root, rootMargin: '700px 0px' }
     );
     io.observe(sentinel);
     return () => io.disconnect();
-  }, [visibleCount, galleryEntries.length]);
+  }, [
+    canLoadMore,
+    useRemoteBranchQuery,
+    visibleCount,
+    galleryEntries.length,
+    loadingMore,
+    remoteState?.hasMore,
+    remoteState?.groups.length,
+    treeFilterOptions,
+    branchQueryTarget,
+    sortBy,
+    sortDir,
+    mergeMultiFormat,
+  ]);
 
-  const renderedEntries = useMemo(() => galleryEntries.slice(0, visibleCount), [galleryEntries, visibleCount]);
+  const renderedEntries = useMemo(
+    () => (useRemoteBranchQuery ? galleryEntries : galleryEntries.slice(0, visibleCount)),
+    [useRemoteBranchQuery, galleryEntries, visibleCount]
+  );
 
   // Build reverse index from artifactId / sessionId -> outline branch node IDs & ancestor paths
   const outlineIndex = useMemo(() => {
@@ -798,6 +1037,9 @@ export function OutlineGalleryView({
   const renderTreeRow = (node: TreeNodeDTO, depth: number) => {
     if (node.nodeType === 'artifact' || node.nodeType === 'overflow') return null;
     const branchChildren = sortBranchChildren(node.children);
+    const overflowSessionsNode = node.children.find(
+      (c) => c.nodeType === 'overflow' && c.overflow && c.overflow.kind !== 'session_artifacts'
+    );
     const hasBranchChildren = branchChildren.length > 0;
     const isOpen = openMap[node.id] ?? depth < 2;
     const isActive = (selectedBranch?.id ?? tree?.id) === node.id;
@@ -873,6 +1115,27 @@ export function OutlineGalleryView({
           {node.session?.canOpenChat && <OriginalChatActions sessionId={node.session.id} compact />}
         </div>
         {isOpen && hasBranchChildren && branchChildren.map((ch) => renderTreeRow(ch, depth + 1))}
+        {isOpen && overflowSessionsNode && onLoadOverflow && (
+          <button
+            type="button"
+            disabled={Boolean(loadingOverflowIds[overflowSessionsNode.id])}
+            onClick={() => {
+              if (loadingOverflowIds[overflowSessionsNode.id]) return;
+              setLoadingOverflowIds((prev) => ({ ...prev, [overflowSessionsNode.id]: true }));
+              void Promise.resolve(onLoadOverflow(node.id, overflowSessionsNode)).finally(() => {
+                setLoadingOverflowIds((prev) => ({ ...prev, [overflowSessionsNode.id]: false }));
+              });
+            }}
+            style={{ paddingLeft: `${(depth + 1) * 14 + 24}px` }}
+            className="mt-0.5 flex w-full items-center gap-1.5 rounded-lg py-1 pr-2 text-left text-[11px] font-medium text-indigo-600 hover:bg-indigo-500/10 disabled:opacity-50 dark:text-indigo-400"
+          >
+            <span>
+              {loadingOverflowIds[overflowSessionsNode.id]
+                ? '正在加载历史对话…'
+                : `+ ${overflowSessionsNode.label}`}
+            </span>
+          </button>
+        )}
       </div>
     );
   };
@@ -983,9 +1246,9 @@ export function OutlineGalleryView({
           <div className="min-w-0">
             <h2 className="truncate text-base font-semibold">{selectedBranch?.label}</h2>
             <p className="text-xs text-[var(--text-muted)]">
-              {mergeMultiFormat && galleryEntries.length !== galleryArtifacts.length
-                ? `共 ${galleryEntries.length} 项成果（含 ${galleryArtifacts.length} 个多格式文件）`
-                : `共 ${galleryArtifacts.length} 个文件`}
+              {mergeMultiFormat && totalGroupCount !== totalArtifactCount
+                ? `共 ${totalGroupCount} 项成果（含 ${totalArtifactCount} 个独立文件）`
+                : `共 ${totalArtifactCount} 个文件`}
             </p>
           </div>
 
@@ -1088,9 +1351,9 @@ export function OutlineGalleryView({
                 );
               })}
             </div>
-            {visibleCount < galleryEntries.length && (
+            {canLoadMore && (
               <div ref={loadMoreRef} className="flex items-center justify-center py-6 text-xs text-[var(--text-muted)]">
-                已渲染 {renderedEntries.length} / {galleryEntries.length} 项，继续滚动自动加载…
+                已渲染 {renderedEntries.length} / {totalGroupCount} 项，继续滚动自动加载…
               </div>
             )}
           </>

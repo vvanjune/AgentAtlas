@@ -40,6 +40,7 @@ interface AtlasFlowNodeData extends Record<string, unknown> {
   hasChildren: boolean;
   isSelected: boolean;
   isOnActivePath: boolean;
+  isLoadingOverflow?: boolean;
   onToggleExpand: (nodeId: string) => void;
   onSelectArtifact: (artifact: ArtifactWithContext, nodeId: string, evt: React.MouseEvent) => void;
   onContextMenuArtifact: (artifact: ArtifactWithContext, nodeId: string, evt: React.MouseEvent) => void;
@@ -71,6 +72,7 @@ function AtlasNodeCard({ data }: NodeProps<Node<AtlasFlowNodeData>>) {
     hasChildren,
     isSelected,
     isOnActivePath,
+    isLoadingOverflow,
     onToggleExpand,
     onSelectArtifact,
     onContextMenuArtifact,
@@ -303,7 +305,7 @@ function AtlasNodeCard({ data }: NodeProps<Node<AtlasFlowNodeData>>) {
       onClick={() => onSelectContainer(treeNode)}
     >
       <Handle type="target" position={Position.Left} className="!h-2 !w-2 !border-0 !bg-indigo-400/70" />
-      <span className="truncate">{treeNode.label}</span>
+      <span className="truncate">{isLoadingOverflow ? '正在加载更多…' : treeNode.label}</span>
     </div>
   );
 }
@@ -337,13 +339,14 @@ function layoutTreeToFlow(
   projectPageLimits: Record<string, number>,
   selectedArtifactId: string | null,
   activeNodeId: string | null,
+  loadingOverflowIds: Set<string>,
   handlers: {
     onToggleExpand: (nodeId: string) => void;
     onExpandMoreChildren: (parentId: string) => void;
     onSelectArtifact: (artifact: ArtifactWithContext, nodeId: string, evt: React.MouseEvent) => void;
     onContextMenuArtifact: (artifact: ArtifactWithContext, nodeId: string, evt: React.MouseEvent) => void;
     onHoverArtifact: (artifactId: string | null) => void;
-    onSelectContainer: (node: TreeNodeDTO) => void;
+    onSelectContainer: (node: TreeNodeDTO, parentId?: string) => void;
   }
 ): { nodes: Node<AtlasFlowNodeData>[]; edges: Edge[] } {
   // Compute active ancestor path for glow highlighting
@@ -371,6 +374,7 @@ function layoutTreeToFlow(
 
   const visibleNodes: TreeNodeDTO[] = [];
   const rawEdges: Array<{ source: string; target: string; agentType?: string; active: boolean; isOverflow?: boolean }> = [];
+  const overflowParentMap = new Map<string, string>();
 
   const traverse = (node: TreeNodeDTO) => {
     visibleNodes.push(node);
@@ -402,12 +406,16 @@ function layoutTreeToFlow(
       }
 
       for (const child of shownChildren) {
+        if (child.nodeType === 'overflow') {
+          overflowParentMap.set(child.id, node.id);
+        }
         g.setEdge(node.id, child.id);
         rawEdges.push({
           source: node.id,
           target: child.id,
           agentType: child.agentType,
           active: activePathSet.has(node.id) && activePathSet.has(child.id),
+          isOverflow: child.nodeType === 'overflow',
         });
         traverse(child);
       }
@@ -450,6 +458,7 @@ function layoutTreeToFlow(
         hasChildren: n.children.length > 0,
         isSelected,
         isOnActivePath: activePathSet.has(n.id),
+        isLoadingOverflow: n.nodeType === 'overflow' && loadingOverflowIds.has(n.id),
         onToggleExpand: handlers.onToggleExpand,
         onSelectArtifact: handlers.onSelectArtifact,
         onContextMenuArtifact: handlers.onContextMenuArtifact,
@@ -458,7 +467,7 @@ function layoutTreeToFlow(
           if (clicked.nodeType === 'overflow' && clicked.id.startsWith('more_') && clicked.refId) {
             handlers.onExpandMoreChildren(clicked.refId);
           } else {
-            handlers.onSelectContainer(clicked);
+            handlers.onSelectContainer(clicked, overflowParentMap.get(clicked.id));
           }
         },
       },
@@ -499,6 +508,8 @@ interface TreeCanvasProps {
   tree: TreeNodeDTO | null;
   focusedRootNode: TreeNodeDTO | null;
   selectedArtifactId: string | null;
+  selectedArtifactSessionIds?: string[];
+  onLoadOverflow?: (parentNodeId: string, overflowNode: TreeNodeDTO) => Promise<void> | void;
   onClickArtifact: (artifact: ArtifactWithContext, evt: React.MouseEvent) => void;
   onContextMenuArtifact: (artifact: ArtifactWithContext, evt: React.MouseEvent) => void;
   onHoverArtifact: (artifactId: string | null) => void;
@@ -510,6 +521,8 @@ function TreeCanvasInner({
   tree,
   focusedRootNode,
   selectedArtifactId,
+  selectedArtifactSessionIds,
+  onLoadOverflow,
   onClickArtifact,
   onContextMenuArtifact,
   onHoverArtifact,
@@ -523,6 +536,8 @@ function TreeCanvasInner({
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [pageLimits, setPageLimits] = useState<Record<string, number>>({});
   const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
+  const [loadingOverflowIds, setLoadingOverflowIds] = useState<Set<string>>(new Set());
+  const autoExpandAttemptsRef = useRef<Set<string>>(new Set());
 
   // Automatic macOS Trackpad (2-finger pan + pinch zoom) vs Mouse (wheel zoom + drag pan) router.
   // Uses Chromium WheelEvent signatures (ctrlKey pinch, wheelDelta % 120 discrete clicks, deltaX, and 160ms gesture session latching).
@@ -661,12 +676,50 @@ function TreeCanvasInner({
         for (const id of ancestors) next.add(id);
         return next;
       });
+      return;
     }
-  }, [effectiveRoot, selectedArtifactId]);
+
+    // If the selected artifact lives behind a backend session overflow node inside effectiveRoot, load it on demand
+    if (onLoadOverflow && selectedArtifactSessionIds && selectedArtifactSessionIds.length > 0) {
+      const sessSet = new Set(selectedArtifactSessionIds);
+      const findSessionOverflow = (
+        cur: TreeNodeDTO,
+        trail: string[]
+      ): { sessNode: TreeNodeDTO; ovNode: TreeNodeDTO; trail: string[] } | null => {
+        if (cur.nodeType === 'session' && cur.refId && sessSet.has(cur.refId)) {
+          const ov = cur.children.find((c) => c.nodeType === 'overflow' && c.overflow);
+          if (ov) return { sessNode: cur, ovNode: ov, trail };
+        }
+        for (const ch of cur.children) {
+          const hit = findSessionOverflow(ch, [...trail, cur.id]);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const match = findSessionOverflow(effectiveRoot, []);
+      if (match && match.ovNode.overflow) {
+        const attemptKey = `${selectedArtifactId}::${match.ovNode.id}::${match.ovNode.overflow.offset}`;
+        if (!autoExpandAttemptsRef.current.has(attemptKey)) {
+          autoExpandAttemptsRef.current.add(attemptKey);
+          setExpandedIds((prev) => {
+            const next = new Set(prev);
+            for (const id of match.trail) next.add(id);
+            next.add(match.sessNode.id);
+            return next;
+          });
+          setPageLimits((prev) => ({
+            ...prev,
+            [match.sessNode.id]: Math.max(prev[match.sessNode.id] ?? 8, match.sessNode.children.length + 36),
+          }));
+          void onLoadOverflow(match.sessNode.id, match.ovNode);
+        }
+      }
+    }
+  }, [effectiveRoot, selectedArtifactId, selectedArtifactSessionIds, onLoadOverflow]);
 
   const { nodes: computedNodes, edges: computedEdges } = useMemo(() => {
     if (!effectiveRoot) return { nodes: [], edges: [] };
-    return layoutTreeToFlow(effectiveRoot, expandedIds, pageLimits, selectedArtifactId, activeNodeId, {
+    return layoutTreeToFlow(effectiveRoot, expandedIds, pageLimits, selectedArtifactId, activeNodeId, loadingOverflowIds, {
       onToggleExpand: (nodeId) => {
         setExpandedIds((prev) => {
           const next = new Set(prev);
@@ -690,12 +743,44 @@ function TreeCanvasInner({
         onContextMenuArtifact(art, evt);
       },
       onHoverArtifact,
-      onSelectContainer: (node) => {
+      onSelectContainer: (node, parentId) => {
+        if (node.nodeType === 'overflow' && node.overflow && parentId && onLoadOverflow) {
+          if (loadingOverflowIds.has(node.id)) return;
+          setLoadingOverflowIds((prev) => {
+            const next = new Set(prev);
+            next.add(node.id);
+            return next;
+          });
+          setPageLimits((prev) => ({
+            ...prev,
+            [parentId]: Math.max(prev[parentId] ?? 8, node.overflow!.offset + 36),
+          }));
+          void Promise.resolve(onLoadOverflow(parentId, node)).finally(() => {
+            setLoadingOverflowIds((prev) => {
+              const next = new Set(prev);
+              next.delete(node.id);
+              return next;
+            });
+          });
+          return;
+        }
         setActiveNodeId(node.id);
         onSelectContainer(node);
       },
     });
-  }, [effectiveRoot, expandedIds, pageLimits, selectedArtifactId, activeNodeId, onClickArtifact, onContextMenuArtifact, onHoverArtifact, onSelectContainer]);
+  }, [
+    effectiveRoot,
+    expandedIds,
+    pageLimits,
+    selectedArtifactId,
+    activeNodeId,
+    loadingOverflowIds,
+    onLoadOverflow,
+    onClickArtifact,
+    onContextMenuArtifact,
+    onHoverArtifact,
+    onSelectContainer,
+  ]);
 
   const [nodes, setNodes, onNodesChange] = useNodesState(computedNodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState(computedEdges);

@@ -1,9 +1,9 @@
 {
   "name": "@agent-atlas/desktop",
-  "version": "0.1.0",
+  "version": "0.1.1-rc.1",
   "private": true,
   "author": "AgentAtlas",
-  "description": "AgentAtlas macOS Desktop App",
+  "description": "AgentAtlas Windows and macOS Desktop App",
   "type": "module",
   "main": "./dist/electron/main.mjs",
   "scripts": {
@@ -13,8 +13,10 @@
     "build": "pnpm run build:electron && pnpm run build:renderer",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.electron.json && tsc --noEmit -p tsconfig.preload.json",
     "pack": "electron-builder --mac --dir && codesign --force --deep --sign - release/mac-arm64/AgentAtlas.app",
+    "pack:win": "electron-builder --config electron-builder.win.yml --win --x64",
     "dist:mac": "electron-builder --mac",
-    "test": "echo 'desktop smoke tested via core/adapters + build'"
+    "test": "node scripts/check-desktop.mjs",
+    "test:electron": "electron scripts/smoke.cjs"
   },
   "dependencies": {
     "@agent-atlas/adapters": "workspace:*",

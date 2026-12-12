@@ -1,11 +1,14 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   DELIVERABLE_CATEGORIES,
+  classifyFile,
   computeVisualStemKey,
   getDefaultAtlasDir,
   isAcquiredReferencePath,
+  isCloudDatalessFile,
   isMetaInstructionDoc,
   isProcessOrIntermediateArtifact,
   isVisualImageExt,
@@ -25,11 +28,15 @@ import type {
   ArtifactRole,
   ArtifactStatus,
   ArtifactWithContext,
+  BranchArtifactGroupDTO,
+  BranchArtifactsPageDTO,
+  BranchArtifactsQueryOptions,
   CollectionItemRecord,
   CollectionNodeRecord,
   CollectionRecord,
   DeliveryBatchDTO,
   DeliveryBatchRecord,
+  ExportArtifactBundleItem,
   OverviewStatsDTO,
   ProjectRecord,
   SearchArtifactsOptions,
@@ -37,7 +44,39 @@ import type {
   SessionRecord,
   TreeFilterOptions,
   TreeNodeDTO,
+  TreeOverflowRequest,
+  TreeOverflowResultDTO,
 } from './types.js';
+
+const zhCollator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+
+const FORMAT_PRIORITY: Record<string, number> = {
+  '.png': 1,
+  '.webp': 2,
+  '.jpg': 3,
+  '.jpeg': 4,
+  '.svg': 5,
+  '.pdf': 6,
+  '.tiff': 7,
+  '.tif': 8,
+  '.eps': 9,
+};
+
+function getFormatRank(ext: string): number {
+  return FORMAT_PRIORITY[ext.toLowerCase()] ?? 50;
+}
+
+function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+function chunkArray<T>(items: T[], size = 400): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
 
 function inferActivityFromEventType(eventType: ArtifactEventRecord['eventType']): ArtifactActivity {
   if (eventType === 'created' || eventType === 'generated_image' || eventType === 'command_output') return 'generated';
@@ -242,7 +281,25 @@ export class AtlasDatabase {
         manifest_path TEXT NOT NULL DEFAULT '',
         claimed_thread_id TEXT NOT NULL DEFAULT ''
       );
+      CREATE TABLE IF NOT EXISTS artifact_path_aliases (
+        alias_path TEXT PRIMARY KEY,
+        artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+        created_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_artifact_aliases_art ON artifact_path_aliases(artifact_id);
+      CREATE TABLE IF NOT EXISTS search_fts_docids (
+        doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        artifact_id TEXT NOT NULL UNIQUE REFERENCES artifacts(id) ON DELETE CASCADE
+      );
     `);
+
+    // Ensure existing databases seamlessly migrate to 1:1 rowid-mapped search_fts_docids
+    const artCount = (this.db.prepare('SELECT COUNT(*) AS c FROM artifacts').get() as { c: number }).c;
+    const docIdCount = (this.db.prepare('SELECT COUNT(*) AS c FROM search_fts_docids').get() as { c: number }).c;
+    const ftsCount = (this.db.prepare('SELECT COUNT(*) AS c FROM search_fts').get() as { c: number }).c;
+    if (artCount > 0 && (docIdCount !== artCount || ftsCount !== docIdCount)) {
+      this.rebuildSearchIndex();
+    }
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -285,8 +342,8 @@ export class AtlasDatabase {
       .run(scopeKey, value, Date.now());
   }
 
-  upsertProject(project: ProjectRecord): void {
-    this.db
+  upsertProject(project: ProjectRecord): boolean {
+    const res = this.db
       .prepare(
         `INSERT INTO projects (id, agent_type, external_id, name, root_path, unified_key, created_at_ms, updated_at_ms)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -294,7 +351,11 @@ export class AtlasDatabase {
            name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE projects.name END,
            root_path = excluded.root_path,
            unified_key = excluded.unified_key,
-           updated_at_ms = MAX(projects.updated_at_ms, excluded.updated_at_ms)`
+           updated_at_ms = MAX(projects.updated_at_ms, excluded.updated_at_ms)
+         WHERE (excluded.name <> '' AND projects.name <> excluded.name)
+            OR projects.root_path <> excluded.root_path
+            OR projects.unified_key <> excluded.unified_key
+            OR excluded.updated_at_ms > projects.updated_at_ms`
       )
       .run(
         project.id,
@@ -306,10 +367,11 @@ export class AtlasDatabase {
         project.createdAtMs,
         project.updatedAtMs
       );
+    return Number(res.changes ?? 0) > 0;
   }
 
-  upsertSession(session: SessionRecord): void {
-    this.db
+  upsertSession(session: SessionRecord): boolean {
+    const res = this.db
       .prepare(
         `INSERT INTO sessions (
            id, agent_type, external_id, project_id, parent_session_id,
@@ -323,7 +385,15 @@ export class AtlasDatabase {
            cwd = CASE WHEN excluded.cwd <> '' THEN excluded.cwd ELSE sessions.cwd END,
            model = CASE WHEN excluded.model <> '' THEN excluded.model ELSE sessions.model END,
            archived = excluded.archived,
-           updated_at_ms = MAX(sessions.updated_at_ms, excluded.updated_at_ms)`
+           updated_at_ms = MAX(sessions.updated_at_ms, excluded.updated_at_ms)
+         WHERE (excluded.project_id IS NOT NULL AND sessions.project_id IS NOT excluded.project_id)
+            OR (excluded.parent_session_id IS NOT NULL AND sessions.parent_session_id IS NOT excluded.parent_session_id)
+            OR (excluded.title <> '' AND sessions.title <> excluded.title)
+            OR (excluded.preview <> '' AND sessions.preview <> excluded.preview)
+            OR (excluded.cwd <> '' AND sessions.cwd <> excluded.cwd)
+            OR (excluded.model <> '' AND sessions.model <> excluded.model)
+            OR sessions.archived <> excluded.archived
+            OR excluded.updated_at_ms > sessions.updated_at_ms`
       )
       .run(
         session.id,
@@ -339,6 +409,7 @@ export class AtlasDatabase {
         session.createdAtMs,
         session.updatedAtMs
       );
+    return Number(res.changes ?? 0) > 0;
   }
 
   getSessionById(id: string): SessionRecord | null {
@@ -358,6 +429,30 @@ export class AtlasDatabase {
       .prepare('SELECT * FROM artifacts WHERE id = ?')
       .get(id) as Record<string, unknown> | undefined;
     return row ? this.mapArtifactRow(row) : null;
+  }
+
+  getArtifactByAlias(aliasPath: string): ArtifactRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT a.* FROM artifact_path_aliases apa
+         JOIN artifacts a ON a.id = apa.artifact_id
+         WHERE apa.alias_path = ?`
+      )
+      .get(aliasPath) as Record<string, unknown> | undefined;
+    return row ? this.mapArtifactRow(row) : null;
+  }
+
+  addPathAlias(aliasPath: string, artifactId: string): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO artifact_path_aliases (alias_path, artifact_id, created_at_ms)
+         VALUES (?, ?, ?)`
+      )
+      .run(aliasPath, artifactId, Date.now());
+  }
+
+  deletePathAlias(aliasPath: string): void {
+    this.db.prepare('DELETE FROM artifact_path_aliases WHERE alias_path = ?').run(aliasPath);
   }
 
   getSessionDeliveryFiles(sessionId: string): ArtifactRecord[] {
@@ -391,7 +486,13 @@ export class AtlasDatabase {
       .prepare('SELECT id, first_seen_ms FROM artifacts WHERE canonical_path = ?')
       .get(artifact.canonicalPath) as { id: string; first_seen_ms: number } | undefined;
 
-    const id = existing?.id ?? artifact.id;
+    let id = existing?.id ?? artifact.id;
+    if (!existing) {
+      const idCollision = this.db.prepare('SELECT id FROM artifacts WHERE id = ?').get(id) as { id: string } | undefined;
+      if (idCollision) {
+        id = stableId('art', artifact.canonicalPath, String(Date.now()), crypto.randomBytes(4).toString('hex'));
+      }
+    }
     const firstSeen = existing ? Math.min(existing.first_seen_ms, artifact.firstSeenMs) : artifact.firstSeenMs;
 
     this.db
@@ -415,7 +516,20 @@ export class AtlasDatabase {
            purpose = CASE WHEN excluded.purpose <> '' THEN excluded.purpose ELSE artifacts.purpose END,
            origin = CASE WHEN excluded.origin <> 'unknown' THEN excluded.origin ELSE artifacts.origin END,
            first_seen_ms = MIN(artifacts.first_seen_ms, excluded.first_seen_ms),
-           last_seen_ms = MAX(artifacts.last_seen_ms, excluded.last_seen_ms)`
+           last_seen_ms = MAX(artifacts.last_seen_ms, excluded.last_seen_ms)
+         WHERE artifacts.file_name <> excluded.file_name
+            OR artifacts.ext <> excluded.ext
+            OR artifacts.category <> excluded.category
+            OR artifacts.mime_type <> excluded.mime_type
+            OR artifacts.file_size <> excluded.file_size
+            OR artifacts.mtime_ms <> excluded.mtime_ms
+            OR artifacts.exists_on_disk <> excluded.exists_on_disk
+            OR (excluded.content_hash <> '' AND artifacts.content_hash <> excluded.content_hash)
+            OR (excluded.group_id <> '' AND NOT excluded.group_id LIKE 'auto::%' AND artifacts.group_id <> excluded.group_id)
+            OR (excluded.purpose <> '' AND artifacts.purpose <> excluded.purpose)
+            OR (excluded.origin <> 'unknown' AND artifacts.origin <> excluded.origin)
+            OR excluded.first_seen_ms < artifacts.first_seen_ms
+            OR excluded.last_seen_ms > artifacts.last_seen_ms`
       )
       .run(
         id,
@@ -611,7 +725,7 @@ export class AtlasDatabase {
   private recomputeSingleArtifactRole(artifactId: string): void {
     const a = this.db
       .prepare(
-        `SELECT id, canonical_path, file_name, ext, category, status_flag, user_role_override, origin
+        `SELECT id, canonical_path, file_name, ext, category, status_flag, role, reason_codes, user_role_override, origin
          FROM artifacts WHERE id = ?`
       )
       .get(artifactId) as
@@ -622,6 +736,8 @@ export class AtlasDatabase {
           ext: string;
           category: ArtifactCategory;
           status_flag: ArtifactStatus;
+          role: ArtifactRole;
+          reason_codes: string;
           user_role_override: ArtifactRole | '';
           origin: ArtifactOrigin;
         }
@@ -645,9 +761,12 @@ export class AtlasDatabase {
     }>;
 
     const { role, reasonCodes, origin } = this.evaluateArtifactRole(a, events);
-    this.db
-      .prepare('UPDATE artifacts SET role = ?, reason_codes = ?, origin = ? WHERE id = ?')
-      .run(role, JSON.stringify(reasonCodes), origin, artifactId);
+    const reasonJson = JSON.stringify(reasonCodes);
+    if (a.role !== role || a.reason_codes !== reasonJson || a.origin !== origin) {
+      this.db
+        .prepare('UPDATE artifacts SET role = ?, reason_codes = ?, origin = ? WHERE id = ?')
+        .run(role, reasonJson, origin, artifactId);
+    }
   }
 
   private evaluateArtifactRole(
@@ -783,33 +902,157 @@ export class AtlasDatabase {
 
   /**
    * Recomputes `role`, `reason_codes`, `origin`, and multi-format visual `group_id` across
-   * the entire database (or specified artifact IDs for role-only refresh).
+   * the entire database (or specified artifact IDs plus their auto visual group siblings).
    */
   recomputeArtifactRoles(artifactIds?: string[]): void {
     this.runInTransaction(() => {
-      if (artifactIds && artifactIds.length > 0) {
-        for (const id of artifactIds) {
-          this.recomputeSingleArtifactRole(id);
-        }
-        return;
-      }
-
-      const allArts = this.db
-        .prepare(
-          `SELECT id, canonical_path, file_name, ext, category, status_flag, user_role_override, group_id, origin
-           FROM artifacts`
-        )
-        .all() as Array<{
+      type ArtRoleRow = {
         id: string;
         canonical_path: string;
         file_name: string;
         ext: string;
         category: ArtifactCategory;
         status_flag: ArtifactStatus;
+        role: ArtifactRole;
+        reason_codes: string;
         user_role_override: ArtifactRole | '';
         group_id: string;
         origin: ArtifactOrigin;
-      }>;
+      };
+      type EvRoleRow = {
+        artifact_id: string;
+        event_type: ArtifactEventRecord['eventType'];
+        extraction_tier: ArtifactEventRecord['extractionTier'];
+        activity: ArtifactActivity;
+        event_role: ArtifactRole | '';
+        reason_code: string;
+      };
+
+      if (artifactIds && artifactIds.length > 0) {
+        const seedIds = Array.from(new Set(artifactIds));
+        const seedRows: ArtRoleRow[] = [];
+        for (const chunk of chunkArray(seedIds, 400)) {
+          const ph = chunk.map(() => '?').join(',');
+          seedRows.push(
+            ...(this.db
+              .prepare(
+                `SELECT id, canonical_path, file_name, ext, category, status_flag, role, reason_codes, user_role_override, group_id, origin
+                 FROM artifacts WHERE id IN (${ph})`
+              )
+              .all(...chunk) as ArtRoleRow[])
+          );
+        }
+        if (seedRows.length === 0) return;
+
+        // Expand scope to siblings sharing the same auto visual stem or old auto:: groupId
+        const scopeMap = new Map<string, ArtRoleRow>();
+        const targetAutoGroups = new Set<string>();
+        const targetDirs = new Set<string>();
+        for (const row of seedRows) {
+          scopeMap.set(row.id, row);
+          if (row.group_id.startsWith('auto::')) {
+            targetAutoGroups.add(row.group_id);
+          }
+          const stemKey = computeVisualStemKey(row.canonical_path, row.ext);
+          if (stemKey) {
+            targetAutoGroups.add(stemKey);
+            targetDirs.add(path.dirname(row.canonical_path));
+          }
+        }
+
+        if (targetAutoGroups.size > 0) {
+          for (const chunk of chunkArray(Array.from(targetAutoGroups), 400)) {
+            const ph = chunk.map(() => '?').join(',');
+            const groupPeers = this.db
+              .prepare(
+                `SELECT id, canonical_path, file_name, ext, category, status_flag, role, reason_codes, user_role_override, group_id, origin
+                 FROM artifacts WHERE group_id IN (${ph})`
+              )
+              .all(...chunk) as ArtRoleRow[];
+            for (const p of groupPeers) scopeMap.set(p.id, p);
+          }
+        }
+
+        for (const dir of targetDirs) {
+          const dirPrefix = dir + path.sep;
+          const dirRows = this.db
+            .prepare(
+              `SELECT id, canonical_path, file_name, ext, category, status_flag, role, reason_codes, user_role_override, group_id, origin
+               FROM artifacts WHERE canonical_path LIKE ? ESCAPE '\\'`
+            )
+            .all(`${escapeLikePattern(dirPrefix)}%`) as ArtRoleRow[];
+          for (const r of dirRows) {
+            if (path.dirname(r.canonical_path) !== dir) continue;
+            const sk = computeVisualStemKey(r.canonical_path, r.ext);
+            if (sk && targetAutoGroups.has(sk)) {
+              scopeMap.set(r.id, r);
+            }
+          }
+        }
+
+        const scopedIds = Array.from(scopeMap.keys());
+        const eventsByArt = new Map<string, EvRoleRow[]>();
+        for (const chunk of chunkArray(scopedIds, 400)) {
+          const ph = chunk.map(() => '?').join(',');
+          const evRows = this.db
+            .prepare(
+              `SELECT artifact_id, event_type, extraction_tier, activity, event_role, reason_code
+               FROM artifact_events
+               WHERE artifact_id IN (${ph})
+               ORDER BY occurred_at_ms DESC`
+            )
+            .all(...chunk) as EvRoleRow[];
+          for (const ev of evRows) {
+            const list = eventsByArt.get(ev.artifact_id);
+            if (list) list.push(ev);
+            else eventsByArt.set(ev.artifact_id, [ev]);
+          }
+        }
+
+        const stemBuckets = new Map<string, Array<{ id: string; ext: string }>>();
+        for (const a of scopeMap.values()) {
+          if (a.group_id && !a.group_id.startsWith('auto::')) continue;
+          const stemKey = computeVisualStemKey(a.canonical_path, a.ext);
+          if (!stemKey) continue;
+          const list = stemBuckets.get(stemKey);
+          if (list) list.push({ id: a.id, ext: a.ext });
+          else stemBuckets.set(stemKey, [{ id: a.id, ext: a.ext }]);
+        }
+
+        const autoGroupMap = new Map<string, string>();
+        for (const [stemKey, members] of stemBuckets.entries()) {
+          if (members.length >= 2 && members.some((m) => isVisualImageExt(m.ext))) {
+            for (const m of members) autoGroupMap.set(m.id, stemKey);
+          }
+        }
+
+        const updStmt = this.db.prepare(
+          'UPDATE artifacts SET role = ?, reason_codes = ?, origin = ?, group_id = ? WHERE id = ?'
+        );
+        for (const a of scopeMap.values()) {
+          const evs = eventsByArt.get(a.id) ?? [];
+          const { role, reasonCodes, origin } = this.evaluateArtifactRole(a, evs);
+          const reasonJson = JSON.stringify(reasonCodes);
+          const nextGroupId =
+            a.group_id && !a.group_id.startsWith('auto::') ? a.group_id : (autoGroupMap.get(a.id) ?? '');
+          if (
+            a.role !== role ||
+            a.reason_codes !== reasonJson ||
+            a.origin !== origin ||
+            a.group_id !== nextGroupId
+          ) {
+            updStmt.run(role, reasonJson, origin, nextGroupId, a.id);
+          }
+        }
+        return;
+      }
+
+      const allArts = this.db
+        .prepare(
+          `SELECT id, canonical_path, file_name, ext, category, status_flag, role, reason_codes, user_role_override, group_id, origin
+           FROM artifacts`
+        )
+        .all() as ArtRoleRow[];
 
       const allEvents = this.db
         .prepare(
@@ -817,16 +1060,9 @@ export class AtlasDatabase {
            FROM artifact_events
            ORDER BY occurred_at_ms DESC`
         )
-        .all() as Array<{
-        artifact_id: string;
-        event_type: ArtifactEventRecord['eventType'];
-        extraction_tier: ArtifactEventRecord['extractionTier'];
-        activity: ArtifactActivity;
-        event_role: ArtifactRole | '';
-        reason_code: string;
-      }>;
+        .all() as EvRoleRow[];
 
-      const eventsByArt = new Map<string, typeof allEvents>();
+      const eventsByArt = new Map<string, EvRoleRow[]>();
       for (const ev of allEvents) {
         const list = eventsByArt.get(ev.artifact_id);
         if (list) list.push(ev);
@@ -859,9 +1095,17 @@ export class AtlasDatabase {
       for (const a of allArts) {
         const evs = eventsByArt.get(a.id) ?? [];
         const { role, reasonCodes, origin } = this.evaluateArtifactRole(a, evs);
+        const reasonJson = JSON.stringify(reasonCodes);
         const nextGroupId =
           a.group_id && !a.group_id.startsWith('auto::') ? a.group_id : (autoGroupMap.get(a.id) ?? '');
-        updStmt.run(role, JSON.stringify(reasonCodes), origin, nextGroupId, a.id);
+        if (
+          a.role !== role ||
+          a.reason_codes !== reasonJson ||
+          a.origin !== origin ||
+          a.group_id !== nextGroupId
+        ) {
+          updStmt.run(role, reasonJson, origin, nextGroupId, a.id);
+        }
       }
     });
   }
@@ -876,16 +1120,36 @@ export class AtlasDatabase {
       .run(edge.sourceArtifactId, edge.targetArtifactId, edge.sessionId, edge.relationType);
   }
 
+  private removeSearchIndexEntries(artifactIds: string[]): void {
+    if (artifactIds.length === 0) return;
+    const getDocIdStmt = this.db.prepare('SELECT doc_id FROM search_fts_docids WHERE artifact_id = ?');
+    const delFtsStmt = this.db.prepare('DELETE FROM search_fts WHERE rowid = ?');
+    const delMapStmt = this.db.prepare('DELETE FROM search_fts_docids WHERE doc_id = ?');
+    for (const id of new Set(artifactIds)) {
+      const row = getDocIdStmt.get(id) as { doc_id: number } | undefined;
+      if (row) {
+        delFtsStmt.run(row.doc_id);
+        delMapStmt.run(row.doc_id);
+      }
+    }
+  }
+
   rebuildSearchIndex(artifactIds?: string[]): void {
     this.runInTransaction(() => {
       if (artifactIds && artifactIds.length > 0) {
-        const delStmt = this.db.prepare('DELETE FROM search_fts WHERE artifact_id = ?');
+        const uniqueIds = Array.from(new Set(artifactIds));
+        const getDocIdStmt = this.db.prepare('SELECT doc_id FROM search_fts_docids WHERE artifact_id = ?');
+        const existsArtStmt = this.db.prepare('SELECT 1 AS ok FROM artifacts WHERE id = ?');
+        const insDocIdStmt = this.db.prepare('INSERT INTO search_fts_docids (artifact_id) VALUES (?)');
+        const delFtsByRowidStmt = this.db.prepare('DELETE FROM search_fts WHERE rowid = ?');
+        const delDocIdStmt = this.db.prepare('DELETE FROM search_fts_docids WHERE doc_id = ?');
         const insStmt = this.db.prepare(`
           INSERT INTO search_fts (
-            artifact_id, file_name, canonical_path, project_names,
+            rowid, artifact_id, file_name, canonical_path, project_names,
             session_titles, prompts, summaries, user_note
           )
           SELECT
+            ?,
             a.id,
             a.file_name,
             a.canonical_path,
@@ -901,18 +1165,34 @@ export class AtlasDatabase {
           WHERE a.id = ?
           GROUP BY a.id
         `);
-        for (const id of artifactIds) {
-          delStmt.run(id);
-          insStmt.run(id);
+        for (const id of uniqueIds) {
+          const existingDoc = getDocIdStmt.get(id) as { doc_id: number } | undefined;
+          if (existingDoc) {
+            delFtsByRowidStmt.run(existingDoc.doc_id);
+          }
+          const exists = Boolean(existsArtStmt.get(id));
+          if (!exists) {
+            if (existingDoc) delDocIdStmt.run(existingDoc.doc_id);
+            continue;
+          }
+          let docId = existingDoc?.doc_id;
+          if (docId === undefined) {
+            const info = insDocIdStmt.run(id);
+            docId = Number(info.lastInsertRowid);
+          }
+          insStmt.run(docId, id);
         }
       } else {
         this.db.exec('DELETE FROM search_fts');
+        this.db.exec('DELETE FROM search_fts_docids WHERE artifact_id NOT IN (SELECT id FROM artifacts)');
+        this.db.exec('INSERT OR IGNORE INTO search_fts_docids (artifact_id) SELECT id FROM artifacts');
         this.db.exec(`
           INSERT INTO search_fts (
-            artifact_id, file_name, canonical_path, project_names,
+            rowid, artifact_id, file_name, canonical_path, project_names,
             session_titles, prompts, summaries, user_note
           )
           SELECT
+            d.doc_id,
             a.id,
             a.file_name,
             a.canonical_path,
@@ -922,6 +1202,7 @@ export class AtlasDatabase {
             COALESCE(GROUP_CONCAT(DISTINCT e.agent_summary), ''),
             trim(a.user_note || ' ' || a.purpose)
           FROM artifacts a
+          JOIN search_fts_docids d ON d.artifact_id = a.id
           LEFT JOIN artifact_events e ON e.artifact_id = a.id
           LEFT JOIN sessions s ON s.id = e.session_id
           LEFT JOIN projects p ON p.id = s.project_id
@@ -929,6 +1210,310 @@ export class AtlasDatabase {
         `);
       }
     });
+  }
+
+  private diskScanCursor = '';
+
+  refreshArtifactsDiskStatus(artifactIds?: string[], options?: { limit?: number }): string[] {
+    type DiskRow = {
+      id: string;
+      canonical_path: string;
+      exists_on_disk: number;
+      file_size: number;
+      mtime_ms: number;
+    };
+
+    const targets: DiskRow[] = [];
+    const seen = new Set<string>();
+
+    if (artifactIds && artifactIds.length > 0) {
+      for (const chunk of chunkArray(Array.from(new Set(artifactIds)), 400)) {
+        const ph = chunk.map(() => '?').join(',');
+        const rows = this.db
+          .prepare(
+            `SELECT id, canonical_path, exists_on_disk, file_size, mtime_ms
+             FROM artifacts WHERE id IN (${ph})`
+          )
+          .all(...chunk) as DiskRow[];
+        for (const r of rows) {
+          if (!seen.has(r.id)) {
+            seen.add(r.id);
+            targets.push(r);
+          }
+        }
+      }
+    } else {
+      const maxCheck = Math.max(1, Math.min(1000, options?.limit ?? 300));
+      // Reserve part of each pass for older files, including files outside batches.
+      // Keyset pagination avoids rechecking only the same newest rows forever.
+      const recentLimit = Math.floor(maxCheck * 0.75);
+      const recent = this.db.prepare(`
+        SELECT id, canonical_path, exists_on_disk, file_size, mtime_ms
+        FROM artifacts ORDER BY last_seen_ms DESC LIMIT ?
+      `).all(recentLimit) as DiskRow[];
+      for (const row of recent) {
+        targets.push(row);
+        seen.add(row.id);
+      }
+      const scan = this.db.prepare(`
+        SELECT id, canonical_path, exists_on_disk, file_size, mtime_ms
+        FROM artifacts WHERE id > ? ORDER BY id LIMIT ?
+      `);
+      const start = this.diskScanCursor;
+      for (const cursor of start ? [start, ''] : ['']) {
+        const rows = scan.all(cursor, maxCheck) as DiskRow[];
+        for (const row of rows) {
+          this.diskScanCursor = row.id;
+          if (!seen.has(row.id)) {
+            targets.push(row);
+            seen.add(row.id);
+          }
+          if (targets.length === maxCheck) break;
+        }
+        if (targets.length === maxCheck) break;
+        this.diskScanCursor = '';
+      }
+    }
+
+    if (targets.length === 0) return [];
+
+    const updates: Array<{
+      id: string;
+      exists: number;
+      fileSize: number;
+      mtimeMs: number;
+      clearHash: boolean;
+    }> = [];
+
+    for (const row of targets) {
+      let nextExists = 0;
+      let nextSize = row.file_size;
+      let nextMtime = row.mtime_ms;
+      let clearHash = false;
+
+      try {
+        const st = fs.statSync(row.canonical_path);
+        if (st.isFile()) {
+          nextExists = 1;
+          if (!isCloudDatalessFile(st)) {
+            nextSize = st.size;
+            nextMtime = Math.floor(st.mtimeMs);
+            if (!row.exists_on_disk || nextSize !== row.file_size || nextMtime !== row.mtime_ms) {
+              clearHash = true;
+            }
+          }
+        }
+      } catch (error) {
+        // Sharing violations and access failures are not proof of deletion.
+        if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) continue;
+        nextExists = 0;
+      }
+
+      if (
+        nextExists !== row.exists_on_disk ||
+        (nextExists === 1 && (nextSize !== row.file_size || nextMtime !== row.mtime_ms))
+      ) {
+        updates.push({ id: row.id, exists: nextExists, fileSize: nextSize, mtimeMs: nextMtime, clearHash });
+      }
+    }
+
+    if (updates.length === 0) return [];
+
+    this.runInTransaction(() => {
+      const stmtKeepHash = this.db.prepare(
+        'UPDATE artifacts SET exists_on_disk = ?, file_size = ?, mtime_ms = ? WHERE id = ?'
+      );
+      const stmtClearHash = this.db.prepare(
+        "UPDATE artifacts SET exists_on_disk = ?, file_size = ?, mtime_ms = ?, content_hash = '' WHERE id = ?"
+      );
+      for (const u of updates) {
+        if (u.clearHash) {
+          stmtClearHash.run(u.exists, u.fileSize, u.mtimeMs, u.id);
+        } else {
+          stmtKeepHash.run(u.exists, u.fileSize, u.mtimeMs, u.id);
+        }
+      }
+    });
+
+    return updates.map((u) => u.id);
+  }
+
+  relocateArtifact(
+    artifactId: string,
+    newPath: string,
+    fp?: { exists?: boolean; fileSize?: number; mtimeMs?: number; contentHash?: string }
+  ): ArtifactRecord | null {
+    const normalizedPath = path.normalize(newPath);
+    const cur = this.getArtifactById(artifactId);
+    if (!cur) return null;
+
+    const classified = classifyFile(normalizedPath);
+    const nextExists = fp?.exists ?? cur.existsOnDisk;
+    const nextSize = fp?.fileSize ?? cur.fileSize;
+    const nextMtime = fp?.mtimeMs ?? cur.mtimeMs;
+    const nextHash = fp?.contentHash ?? cur.contentHash;
+
+    this.runInTransaction(() => {
+      if (normalizedPath !== cur.canonicalPath) {
+        const collision = this.getArtifactByPath(normalizedPath);
+        let mergedStatus = cur.statusFlag;
+        let mergedNote = cur.userNote;
+        let mergedRoleOverride = cur.userRoleOverride;
+        let mergedPurpose = cur.purpose;
+        let mergedFirstSeen = cur.firstSeenMs;
+        let mergedLastSeen = cur.lastSeenMs;
+
+        if (collision && collision.id !== cur.id) {
+          if (mergedStatus === 'none' && collision.statusFlag !== 'none') mergedStatus = collision.statusFlag;
+          if (!mergedNote && collision.userNote) mergedNote = collision.userNote;
+          if (!mergedRoleOverride && collision.userRoleOverride) mergedRoleOverride = collision.userRoleOverride;
+          if (!mergedPurpose && collision.purpose) mergedPurpose = collision.purpose;
+          mergedFirstSeen = Math.min(mergedFirstSeen, collision.firstSeenMs);
+          mergedLastSeen = Math.max(mergedLastSeen, collision.lastSeenMs);
+
+          // 1. Move artifact_events
+          this.db
+            .prepare('UPDATE OR IGNORE artifact_events SET artifact_id = ? WHERE artifact_id = ?')
+            .run(cur.id, collision.id);
+          this.db.prepare('DELETE FROM artifact_events WHERE artifact_id = ?').run(collision.id);
+
+          // 2. Move artifact_lineage safely
+          const lineageRows = this.db
+            .prepare(
+              `SELECT source_artifact_id, target_artifact_id, session_id, relation_type
+               FROM artifact_lineage
+               WHERE source_artifact_id = ? OR target_artifact_id = ?`
+            )
+            .all(collision.id, collision.id) as Array<{
+            source_artifact_id: string;
+            target_artifact_id: string;
+            session_id: string;
+            relation_type: string;
+          }>;
+          const insLin = this.db.prepare(
+            `INSERT OR IGNORE INTO artifact_lineage (source_artifact_id, target_artifact_id, session_id, relation_type)
+             VALUES (?, ?, ?, ?)`
+          );
+          for (const lr of lineageRows) {
+            const src = lr.source_artifact_id === collision.id ? cur.id : lr.source_artifact_id;
+            const tgt = lr.target_artifact_id === collision.id ? cur.id : lr.target_artifact_id;
+            if (src !== tgt) {
+              insLin.run(src, tgt, lr.session_id, lr.relation_type);
+            }
+          }
+          this.db
+            .prepare('DELETE FROM artifact_lineage WHERE source_artifact_id = ? OR target_artifact_id = ?')
+            .run(collision.id, collision.id);
+
+          // 3. Move collection_items safely (handling NULL node_id)
+          const colRows = this.db
+            .prepare('SELECT * FROM collection_items WHERE item_type = ? AND ref_id = ?')
+            .all('artifact', collision.id) as Array<Record<string, unknown>>;
+          for (const cr of colRows) {
+            const cid = String(cr.collection_id);
+            const nid = cr.node_id ? String(cr.node_id) : null;
+            const existingTarget = (
+              nid === null
+                ? this.db
+                    .prepare(
+                      'SELECT id, note, custom_label FROM collection_items WHERE collection_id = ? AND node_id IS NULL AND item_type = ? AND ref_id = ?'
+                    )
+                    .get(cid, 'artifact', cur.id)
+                : this.db
+                    .prepare(
+                      'SELECT id, note, custom_label FROM collection_items WHERE collection_id = ? AND node_id = ? AND item_type = ? AND ref_id = ?'
+                    )
+                    .get(cid, nid, 'artifact', cur.id)
+            ) as { id: string; note: string; custom_label: string } | undefined;
+
+            if (existingTarget) {
+              const incomingNote = String(cr.note ?? '');
+              const incomingLabel = String(cr.custom_label ?? '');
+              if ((!existingTarget.note && incomingNote) || (!existingTarget.custom_label && incomingLabel)) {
+                this.db
+                  .prepare(
+                    `UPDATE collection_items
+                     SET note = CASE WHEN note = '' THEN ? ELSE note END,
+                         custom_label = CASE WHEN custom_label = '' THEN ? ELSE custom_label END
+                     WHERE id = ?`
+                  )
+                  .run(incomingNote, incomingLabel, existingTarget.id);
+              }
+              this.db.prepare('DELETE FROM collection_items WHERE id = ?').run(String(cr.id));
+            } else {
+              this.db
+                .prepare('UPDATE collection_items SET ref_id = ? WHERE id = ?')
+                .run(cur.id, String(cr.id));
+            }
+          }
+
+          // 4. Move aliases & remove FTS index entry before deleting collision row
+          this.db
+            .prepare('UPDATE artifact_path_aliases SET artifact_id = ? WHERE artifact_id = ?')
+            .run(cur.id, collision.id);
+          this.removeSearchIndexEntries([collision.id]);
+          this.db.prepare('DELETE FROM artifacts WHERE id = ?').run(collision.id);
+        }
+
+        this.db
+          .prepare(
+            `UPDATE artifacts
+             SET canonical_path = ?,
+                 file_name = ?,
+                 ext = ?,
+                 category = ?,
+                 mime_type = ?,
+                 exists_on_disk = ?,
+                 file_size = ?,
+                 mtime_ms = ?,
+                 content_hash = ?,
+                 status_flag = ?,
+                 user_note = ?,
+                 user_role_override = ?,
+                 purpose = ?,
+                 first_seen_ms = ?,
+                 last_seen_ms = ?
+             WHERE id = ?`
+          )
+          .run(
+            normalizedPath,
+            path.basename(normalizedPath),
+            classified.ext,
+            classified.category,
+            classified.mimeType,
+            nextExists ? 1 : 0,
+            nextSize,
+            nextMtime,
+            nextHash,
+            mergedStatus,
+            mergedNote,
+            mergedRoleOverride,
+            mergedPurpose,
+            mergedFirstSeen,
+            mergedLastSeen,
+            cur.id
+          );
+
+        this.deletePathAlias(normalizedPath);
+        this.addPathAlias(cur.canonicalPath, cur.id);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE artifacts
+             SET exists_on_disk = ?,
+                 file_size = ?,
+                 mtime_ms = ?,
+                 content_hash = ?
+             WHERE id = ?`
+          )
+          .run(nextExists ? 1 : 0, nextSize, nextMtime, nextHash, cur.id);
+        this.deletePathAlias(normalizedPath);
+      }
+    });
+
+    this.recomputeArtifactRoles([cur.id]);
+    this.rebuildSearchIndex([cur.id]);
+    return this.getArtifactById(cur.id);
   }
 
   updateArtifactMeta(
@@ -945,12 +1530,27 @@ export class AtlasDatabase {
       contentHash?: string;
     }
   ): ArtifactRecord | null {
-    const cur = this.getArtifactById(id);
+    let cur = this.getArtifactById(id);
     if (!cur) return null;
 
-    const nextPath = patch.canonicalPath ?? cur.canonicalPath;
-    const nextFileName = patch.canonicalPath ? path.basename(patch.canonicalPath) : cur.fileName;
-    const nextExt = patch.canonicalPath ? path.extname(patch.canonicalPath).toLowerCase() : cur.ext;
+    if (patch.canonicalPath && path.normalize(patch.canonicalPath) !== cur.canonicalPath) {
+      cur = this.relocateArtifact(id, patch.canonicalPath, {
+        exists: patch.existsOnDisk,
+        fileSize: patch.fileSize,
+        mtimeMs: patch.mtimeMs,
+        contentHash: patch.contentHash,
+      });
+      if (!cur) return null;
+    }
+
+    const nextStatus = patch.statusFlag ?? cur.statusFlag;
+    const nextNote = patch.userNote ?? cur.userNote;
+    const nextRoleOverride = patch.userRoleOverride !== undefined ? patch.userRoleOverride : cur.userRoleOverride;
+    const nextPurpose = patch.purpose !== undefined ? patch.purpose : cur.purpose;
+    const nextExists = patch.existsOnDisk ?? cur.existsOnDisk;
+    const nextSize = patch.fileSize ?? cur.fileSize;
+    const nextMtime = patch.mtimeMs ?? cur.mtimeMs;
+    const nextHash = patch.contentHash ?? cur.contentHash;
 
     this.db
       .prepare(
@@ -959,9 +1559,6 @@ export class AtlasDatabase {
              user_note = ?,
              user_role_override = ?,
              purpose = ?,
-             canonical_path = ?,
-             file_name = ?,
-             ext = ?,
              exists_on_disk = ?,
              file_size = ?,
              mtime_ms = ?,
@@ -969,23 +1566,70 @@ export class AtlasDatabase {
          WHERE id = ?`
       )
       .run(
-        patch.statusFlag ?? cur.statusFlag,
-        patch.userNote ?? cur.userNote,
-        patch.userRoleOverride !== undefined ? patch.userRoleOverride : cur.userRoleOverride,
-        patch.purpose !== undefined ? patch.purpose : cur.purpose,
-        nextPath,
-        nextFileName,
-        nextExt,
-        (patch.existsOnDisk ?? cur.existsOnDisk) ? 1 : 0,
-        patch.fileSize ?? cur.fileSize,
-        patch.mtimeMs ?? cur.mtimeMs,
-        patch.contentHash ?? cur.contentHash,
+        nextStatus,
+        nextNote,
+        nextRoleOverride,
+        nextPurpose,
+        nextExists ? 1 : 0,
+        nextSize,
+        nextMtime,
+        nextHash,
         id
       );
 
     this.recomputeArtifactRoles([id]);
     this.rebuildSearchIndex([id]);
     return this.getArtifactById(id);
+  }
+
+  getArtifactsForExport(artifactIds: string[]): Map<string, ExportArtifactBundleItem> {
+    const result = new Map<string, ExportArtifactBundleItem>();
+    const uniqueIds = Array.from(new Set(artifactIds));
+    if (uniqueIds.length === 0) return result;
+
+    for (const chunk of chunkArray(uniqueIds, 400)) {
+      const ph = chunk.map(() => '?').join(',');
+      const artRows = this.db
+        .prepare(`SELECT * FROM artifacts WHERE id IN (${ph})`)
+        .all(...chunk) as Array<Record<string, unknown>>;
+      for (const r of artRows) {
+        const artifact = this.mapArtifactRow(r);
+        result.set(artifact.id, { artifact, events: [] });
+      }
+
+      const evRows = this.db
+        .prepare(
+          `SELECT
+             e.artifact_id,
+             e.agent_type,
+             e.occurred_at_ms,
+             e.prompt_snippet,
+             e.command_snippet,
+             COALESCE(s.title, '未命名对话') AS session_title,
+             COALESCE(p.name, '') AS project_name
+           FROM artifact_events e
+           LEFT JOIN sessions s ON s.id = e.session_id
+           LEFT JOIN projects p ON p.id = s.project_id
+           WHERE e.artifact_id IN (${ph})
+           ORDER BY e.artifact_id ASC, e.occurred_at_ms DESC`
+        )
+        .all(...chunk) as Array<Record<string, unknown>>;
+
+      for (const er of evRows) {
+        const entry = result.get(String(er.artifact_id));
+        if (!entry || entry.events.length >= 5) continue;
+        entry.events.push({
+          agentType: String(er.agent_type) as AgentType,
+          projectName: String(er.project_name ?? ''),
+          sessionTitle: String(er.session_title ?? ''),
+          occurredAtMs: Number(er.occurred_at_ms ?? 0),
+          promptSnippet: String(er.prompt_snippet ?? ''),
+          commandSnippet: String(er.command_snippet ?? ''),
+        });
+      }
+    }
+
+    return result;
   }
 
   private resolveEffectiveAgents(agentFilter?: AgentType | 'all', enabledAgents?: AgentType[]): AgentType[] {
@@ -1635,6 +2279,118 @@ export class AtlasDatabase {
     return map;
   }
 
+  private isStrictTreeFilter(options: TreeFilterOptions): boolean {
+    return (
+      Boolean(options.search?.trim()) ||
+      (options.statusFilter !== undefined && options.statusFilter !== 'all') ||
+      (options.roles !== undefined && options.roles.length < 5) ||
+      (options.categories !== undefined && options.categories.length < 6) ||
+      (options.categoryGroup !== undefined && options.categoryGroup !== 'all')
+    );
+  }
+
+  private getSessionArtifactsList(sessionId: string, options: TreeFilterOptions): ArtifactWithContext[] {
+    const wantsNonProducedRoles =
+      options.roles !== undefined
+        ? options.roles.some((r) => r === 'reference' || r === 'process' || r === 'unknown')
+        : options.producedOnly === false;
+
+    const havingSql = wantsNonProducedRoles
+      ? ''
+      : `HAVING MAX(CASE
+           WHEN e.extraction_tier IN ('tier0_manifest', 'tier_doc_backfill')
+             OR e.event_type IN ('created', 'modified', 'generated_image', 'command_output', 'referenced')
+           THEN 1 ELSE 0 END) = 1`;
+
+    const where: string[] = ['e.session_id = ?'];
+    const params: Array<string | number> = [sessionId];
+    if (options.minConfidence && options.minConfidence > 0) {
+      where.push('e.confidence >= ?');
+      params.push(options.minConfidence);
+    }
+
+    const rows = this.db
+      .prepare(`
+        SELECT
+          e.session_id,
+          a.*,
+          e.agent_type AS ev_agent_type,
+          e.event_type AS latest_event_type,
+          MAX(e.confidence) AS latest_confidence,
+          MAX(e.occurred_at_ms) AS latest_occurred_at_ms,
+          COALESCE(e.prompt_snippet, '') AS latest_prompt,
+          COALESCE(s.title, '') AS latest_session_title
+        FROM artifact_events e
+        JOIN artifacts a ON a.id = e.artifact_id
+        JOIN sessions s ON s.id = e.session_id
+        WHERE ${where.join(' AND ')}
+        GROUP BY e.session_id, a.id
+        ${havingSql}
+        ORDER BY CASE WHEN a.status_flag = 'final' THEN 0 ELSE 1 END,
+                 CASE WHEN a.mtime_ms > 0 THEN a.mtime_ms ELSE latest_occurred_at_ms END DESC,
+                 a.id ASC
+      `)
+      .all(...params) as Array<Record<string, unknown>>;
+
+    const out: ArtifactWithContext[] = [];
+    for (const r of rows) {
+      const art: ArtifactWithContext = {
+        ...this.mapArtifactRow(r),
+        agents: [String(r.ev_agent_type) as AgentType],
+        sessionCount: 1,
+        latestEventType: (r.latest_event_type as ArtifactEventRecord['eventType']) ?? null,
+        latestConfidence: Number(r.latest_confidence ?? 0),
+        latestPrompt: String(r.latest_prompt ?? ''),
+        latestSessionId: sessionId,
+        latestSessionTitle: String(r.latest_session_title ?? ''),
+        latestOccurredAtMs: Number(r.latest_occurred_at_ms ?? r.last_seen_ms ?? 0),
+      };
+      if (this.filterArtifactMatch(art, options)) {
+        out.push(art);
+      }
+    }
+    return out;
+  }
+
+  getArtifactsWithContextByIds(ids: string[]): Map<string, ArtifactWithContext> {
+    const map = new Map<string, ArtifactWithContext>();
+    const uniqueIds = Array.from(new Set(ids));
+    if (uniqueIds.length === 0) return map;
+
+    for (const chunk of chunkArray(uniqueIds, 400)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(`
+          SELECT
+            a.*,
+            COALESCE((SELECT GROUP_CONCAT(DISTINCT ae.agent_type) FROM artifact_events ae WHERE ae.artifact_id = a.id), '') AS agents_csv,
+            (SELECT COUNT(DISTINCT ae.session_id) FROM artifact_events ae WHERE ae.artifact_id = a.id) AS session_count,
+            le.event_type AS latest_event_type,
+            COALESCE(le.confidence, 0) AS latest_confidence,
+            COALESCE(le.prompt_snippet, '') AS latest_prompt,
+            le.session_id AS latest_session_id,
+            COALESCE(ls.title, '') AS latest_session_title,
+            COALESCE(le.occurred_at_ms, a.last_seen_ms) AS latest_occurred_at_ms
+          FROM artifacts a
+          LEFT JOIN artifact_events le ON le.id = (
+            SELECT ae2.id FROM artifact_events ae2
+            WHERE ae2.artifact_id = a.id
+            ORDER BY ae2.occurred_at_ms DESC, ae2.confidence DESC
+            LIMIT 1
+          )
+          LEFT JOIN sessions ls ON ls.id = le.session_id
+          WHERE a.id IN (${ph})
+        `)
+        .all(...chunk) as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        const mapped = this.mapArtifactWithContext(r);
+        map.set(mapped.id, mapped);
+      }
+    }
+
+    return map;
+  }
+
   private buildAgentTree(options: TreeFilterOptions): TreeNodeDTO {
     const agentLabels: Record<AgentType, string> = {
       antigravity: 'Antigravity',
@@ -1693,49 +2449,53 @@ export class AtlasDatabase {
       let agentArtTotal = 0;
       let agentDelivTotal = 0;
 
+      const strictFilter = this.isStrictTreeFilter(options);
+
       for (const proj of agentProjects) {
         const projSessions = sessionsByProject.get(proj.id) ?? [];
-        const sessionNodes: TreeNodeDTO[] = [];
+        const matchedSessions: Array<{ sess: SessionRecord; arts: ArtifactWithContext[] }> = [];
         let projArtCount = 0;
         let projDelivCount = 0;
 
         for (const sess of projSessions) {
           const arts = sessionArtMap.get(sess.id) ?? [];
-          // If filtering strictly (e.g. search, final, missing, or specific category), skip empty sessions
-          const strictFilter =
-            Boolean(options.search?.trim()) ||
-            (options.statusFilter && options.statusFilter !== 'all') ||
-            (options.roles !== undefined && options.roles.length < 5) ||
-            (options.categories !== undefined && options.categories.length < 6) ||
-            (options.categoryGroup && options.categoryGroup !== 'all');
           if (strictFilter && arts.length === 0) continue;
 
           const delivCount = arts.filter((a) => DELIVERABLE_CATEGORIES.has(a.category)).length;
           projArtCount += arts.length;
           projDelivCount += delivCount;
-
-          if (sessionNodes.length < maxSessions) {
-            sessionNodes.push(this.makeSessionTreeNode(sess, arts));
-          }
+          matchedSessions.push({ sess, arts });
         }
 
-        if (sessionNodes.length === 0 && (options.search?.trim() || (options.statusFilter && options.statusFilter !== 'all'))) {
+        if (matchedSessions.length === 0 && (options.search?.trim() || (options.statusFilter && options.statusFilter !== 'all'))) {
           continue;
         }
         if (projSessions.length === 0) continue;
 
-        if (projSessions.length > maxSessions && sessionNodes.length === maxSessions) {
+        const sessionNodes: TreeNodeDTO[] = matchedSessions
+          .slice(0, maxSessions)
+          .map(({ sess, arts }) => this.makeSessionTreeNode(sess, arts));
+
+        if (matchedSessions.length > maxSessions) {
+          const remaining = matchedSessions.length - maxSessions;
           sessionNodes.push({
             id: `overflow_proj_${proj.id}`,
             nodeType: 'overflow',
-            label: `其余 ${projSessions.length - maxSessions} 条历史对话`,
+            label: `其余 ${remaining} 条历史对话`,
             agentType: agent,
             refId: proj.id,
+            overflow: {
+              kind: 'project_sessions',
+              refId: proj.id,
+              offset: maxSessions,
+              remaining,
+              agentType: agent,
+            },
             children: [],
           });
         }
 
-        agentSessTotal += projSessions.length;
+        agentSessTotal += matchedSessions.length;
         agentArtTotal += projArtCount;
         agentDelivTotal += projDelivCount;
 
@@ -1752,13 +2512,13 @@ export class AtlasDatabase {
             name: proj.name,
             rootPath: proj.rootPath,
             agents: [agent],
-            sessionCount: projSessions.length,
+            sessionCount: matchedSessions.length,
             artifactCount: projArtCount,
             deliverableCount: projDelivCount,
             updatedAtMs: proj.updatedAtMs,
           },
           stats: {
-            sessions: projSessions.length,
+            sessions: matchedSessions.length,
             artifacts: projArtCount,
             deliverables: projDelivCount,
           },
@@ -1863,40 +2623,43 @@ export class AtlasDatabase {
     }
 
     const maxSessions = options.limitSessionsPerProject ?? 25;
+    const strictFilter = this.isStrictTreeFilter(options);
     const projectNodes: TreeNodeDTO[] = [];
 
     for (const bucket of grouped.values()) {
-      const sessionNodes: TreeNodeDTO[] = [];
+      const matchedSessions: Array<{ sess: SessionRecord; arts: ArtifactWithContext[] }> = [];
       let artTotal = 0;
       let delivTotal = 0;
 
       for (const sess of bucket.sessions) {
         const arts = sessionArtMap.get(sess.id) ?? [];
-        const strictFilter =
-          Boolean(options.search?.trim()) ||
-          (options.statusFilter && options.statusFilter !== 'all') ||
-          (options.roles !== undefined && options.roles.length < 5) ||
-          (options.categories !== undefined && options.categories.length < 6) ||
-          (options.categoryGroup && options.categoryGroup !== 'all');
         if (strictFilter && arts.length === 0) continue;
 
         const deliv = arts.filter((a) => DELIVERABLE_CATEGORIES.has(a.category)).length;
         artTotal += arts.length;
         delivTotal += deliv;
-
-        if (sessionNodes.length < maxSessions) {
-          sessionNodes.push(this.makeSessionTreeNode(sess, arts));
-        }
+        matchedSessions.push({ sess, arts });
       }
 
-      if (sessionNodes.length === 0) continue;
+      if (matchedSessions.length === 0) continue;
 
-      if (bucket.sessions.length > maxSessions && sessionNodes.length === maxSessions) {
+      const sessionNodes: TreeNodeDTO[] = matchedSessions
+        .slice(0, maxSessions)
+        .map(({ sess, arts }) => this.makeSessionTreeNode(sess, arts));
+
+      if (matchedSessions.length > maxSessions) {
+        const remaining = matchedSessions.length - maxSessions;
         sessionNodes.push({
           id: `overflow_uproj_${stableId('u', bucket.key)}`,
           nodeType: 'overflow',
-          label: `其余 ${bucket.sessions.length - maxSessions} 条历史对话`,
+          label: `其余 ${remaining} 条历史对话`,
           refId: bucket.key,
+          overflow: {
+            kind: 'unified_project_sessions',
+            refId: bucket.key,
+            offset: maxSessions,
+            remaining,
+          },
           children: [],
         });
       }
@@ -1915,13 +2678,13 @@ export class AtlasDatabase {
           name: bucket.name,
           rootPath: bucket.rootPath,
           agents,
-          sessionCount: bucket.sessions.length,
+          sessionCount: matchedSessions.length,
           artifactCount: artTotal,
           deliverableCount: delivTotal,
           updatedAtMs: bucket.updatedAtMs,
         },
         stats: {
-          sessions: bucket.sessions.length,
+          sessions: matchedSessions.length,
           artifacts: artTotal,
           deliverables: delivTotal,
         },
@@ -1965,12 +2728,20 @@ export class AtlasDatabase {
     }));
 
     if (arts.length > maxArtChildren) {
+      const remaining = arts.length - maxArtChildren;
       artChildren.push({
         id: `overflow_sess_${sess.id}`,
         nodeType: 'overflow',
-        label: `展开其余 ${arts.length - maxArtChildren} 个文件`,
+        label: `展开其余 ${remaining} 个文件`,
         agentType: sess.agentType,
         refId: sess.id,
+        overflow: {
+          kind: 'session_artifacts',
+          refId: sess.id,
+          offset: maxArtChildren,
+          remaining,
+          agentType: sess.agentType,
+        },
         children: [],
       });
     }
@@ -2003,26 +2774,34 @@ export class AtlasDatabase {
       ? collections.filter((c) => c.id === options.collectionId)
       : collections;
 
-    const allArts = new Map<string, ArtifactWithContext>();
-    for (const a of this.getArtifactsWithContext({ limit: 2000 })) {
-      allArts.set(a.id, a);
+    const colItemsMap = new Map<string, CollectionItemRecord[]>();
+    const allItemArtIds: string[] = [];
+    for (const col of targetCollections) {
+      const items = this.listCollectionItems(col.id);
+      colItemsMap.set(col.id, items);
+      for (const item of items) {
+        if (item.itemType === 'artifact') allItemArtIds.push(item.refId);
+      }
     }
 
+    const artById = this.getArtifactsWithContextByIds(allItemArtIds);
     const enabledAgentSet =
       options.enabledAgents !== undefined ? new Set(options.enabledAgents) : null;
 
     const colNodes: TreeNodeDTO[] = targetCollections.map((col) => {
       const folders = this.listCollectionNodes(col.id);
-      const items = this.listCollectionItems(col.id);
+      const items = colItemsMap.get(col.id) ?? [];
+      let visibleArtifactCount = 0;
 
       const makeItemNode = (item: CollectionItemRecord): TreeNodeDTO | null => {
         if (item.itemType === 'artifact') {
-          const art = allArts.get(item.refId);
+          const art = artById.get(item.refId);
           if (!art) return null;
           if (enabledAgentSet && art.agents.length > 0 && !art.agents.some((ag) => enabledAgentSet.has(ag))) {
             return null;
           }
           if (!this.filterArtifactMatch(art, options)) return null;
+          visibleArtifactCount++;
           return {
             id: `citem_${item.id}`,
             nodeType: 'artifact',
@@ -2040,9 +2819,9 @@ export class AtlasDatabase {
           | undefined;
         if (!sessRow) return null;
         const sess = this.mapSessionRow(sessRow);
-        const sessArts = this.getArtifactsWithContext({ sessionId: sess.id, limit: 100 }).filter((a) =>
-          this.filterArtifactMatch(a, options)
-        );
+        if (enabledAgentSet && !enabledAgentSet.has(sess.agentType)) return null;
+        const sessArts = this.getSessionArtifactsList(sess.id, options);
+        visibleArtifactCount += sessArts.length;
         return this.makeSessionTreeNode(sess, sessArts);
       };
 
@@ -2084,7 +2863,7 @@ export class AtlasDatabase {
         subtitle: col.description,
         refId: col.id,
         stats: {
-          artifacts: items.length,
+          artifacts: visibleArtifactCount,
         },
         children: rootChildren,
       };
@@ -2098,6 +2877,394 @@ export class AtlasDatabase {
         artifacts: colNodes.reduce((s, n) => s + (n.stats?.artifacts ?? 0), 0),
       },
       children: colNodes,
+    };
+  }
+
+  loadTreeOverflow(req: TreeOverflowRequest): TreeOverflowResultDTO {
+    const offset = Math.max(0, req.offset);
+    if (req.kind === 'session_artifacts') {
+      const pageSize = Math.max(1, Math.min(200, req.limit ?? 30));
+      const sessRow = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(req.refId) as
+        | Record<string, unknown>
+        | undefined;
+      if (!sessRow) {
+        return { nodes: [], nextOffset: offset, remaining: 0, overflowNode: null };
+      }
+      const sess = this.mapSessionRow(sessRow);
+      const effectiveFilter: TreeFilterOptions = req.agentType
+        ? { ...req.filter, agentFilter: req.agentType }
+        : req.filter;
+      let arts = this.getSessionArtifactsMap(effectiveFilter).get(sess.id);
+      if (!arts || arts.length === 0) {
+        arts = this.getSessionArtifactsList(sess.id, effectiveFilter);
+      }
+      const slice = arts.slice(offset, offset + pageSize);
+      const nextOffset = offset + slice.length;
+      const remaining = Math.max(0, arts.length - nextOffset);
+      const nodes: TreeNodeDTO[] = slice.map((art) => ({
+        id: `art_${sess.id}_${art.id}`,
+        nodeType: 'artifact',
+        label: art.fileName,
+        subtitle: art.canonicalPath,
+        agentType: sess.agentType,
+        agents: art.agents,
+        refId: art.id,
+        artifact: art,
+        children: [],
+      }));
+      const overflowNode: TreeNodeDTO | null =
+        remaining > 0
+          ? {
+              id: `overflow_sess_${sess.id}`,
+              nodeType: 'overflow',
+              label: `展开其余 ${remaining} 个文件`,
+              agentType: sess.agentType,
+              refId: sess.id,
+              overflow: {
+                kind: 'session_artifacts',
+                refId: sess.id,
+                offset: nextOffset,
+                remaining,
+                agentType: sess.agentType,
+              },
+              children: [],
+            }
+          : null;
+      return { nodes, nextOffset, remaining, overflowNode };
+    }
+
+    const pageSize = Math.max(1, Math.min(200, req.limit ?? 28));
+    const sessionArtMap = this.getSessionArtifactsMap(req.filter);
+    const strictFilter = this.isStrictTreeFilter(req.filter);
+
+    if (req.kind === 'project_sessions') {
+      const isUnassigned = req.refId.startsWith('unassigned_');
+      const agentType = req.agentType ?? (isUnassigned ? (req.refId.replace('unassigned_', '') as AgentType) : undefined);
+      const sessRows = (
+        isUnassigned && agentType
+          ? this.db
+              .prepare('SELECT * FROM sessions WHERE project_id IS NULL AND agent_type = ? ORDER BY updated_at_ms DESC')
+              .all(agentType)
+          : this.db
+              .prepare('SELECT * FROM sessions WHERE project_id = ? ORDER BY updated_at_ms DESC')
+              .all(req.refId)
+      ) as Array<Record<string, unknown>>;
+
+      const matched: Array<{ sess: SessionRecord; arts: ArtifactWithContext[] }> = [];
+      for (const r of sessRows) {
+        const s = this.mapSessionRow(r);
+        const arts = sessionArtMap.get(s.id) ?? [];
+        if (strictFilter && arts.length === 0) continue;
+        matched.push({ sess: s, arts });
+      }
+      const slice = matched.slice(offset, offset + pageSize);
+      const nextOffset = offset + slice.length;
+      const remaining = Math.max(0, matched.length - nextOffset);
+      const nodes = slice.map(({ sess, arts }) => this.makeSessionTreeNode(sess, arts));
+      const overflowNode: TreeNodeDTO | null =
+        remaining > 0
+          ? {
+              id: `overflow_proj_${req.refId}`,
+              nodeType: 'overflow',
+              label: `其余 ${remaining} 条历史对话`,
+              agentType: req.agentType,
+              refId: req.refId,
+              overflow: {
+                kind: 'project_sessions',
+                refId: req.refId,
+                offset: nextOffset,
+                remaining,
+                agentType: req.agentType,
+              },
+              children: [],
+            }
+          : null;
+      return { nodes, nextOffset, remaining, overflowNode };
+    }
+
+    // unified_project_sessions
+    const effectiveSet = new Set(this.resolveEffectiveAgents(req.filter.agentFilter, req.filter.enabledAgents));
+    const projectRows = this.db.prepare('SELECT id, unified_key FROM projects').all() as Array<{
+      id: string;
+      unified_key: string;
+    }>;
+    const projKeyById = new Map(projectRows.map((p) => [p.id, p.unified_key]));
+    const sessRows = this.db.prepare('SELECT * FROM sessions ORDER BY updated_at_ms DESC').all() as Array<
+      Record<string, unknown>
+    >;
+    const matched: Array<{ sess: SessionRecord; arts: ArtifactWithContext[] }> = [];
+    for (const r of sessRows) {
+      const s = this.mapSessionRow(r);
+      if (!effectiveSet.has(s.agentType)) continue;
+      const key = (s.projectId ? projKeyById.get(s.projectId) : undefined) || s.cwd || 'unassigned';
+      if (key !== req.refId) continue;
+      const arts = sessionArtMap.get(s.id) ?? [];
+      if (strictFilter && arts.length === 0) continue;
+      matched.push({ sess: s, arts });
+    }
+    const slice = matched.slice(offset, offset + pageSize);
+    const nextOffset = offset + slice.length;
+    const remaining = Math.max(0, matched.length - nextOffset);
+    const nodes = slice.map(({ sess, arts }) => this.makeSessionTreeNode(sess, arts));
+    const overflowNode: TreeNodeDTO | null =
+      remaining > 0
+        ? {
+            id: `overflow_uproj_${stableId('u', req.refId)}`,
+            nodeType: 'overflow',
+            label: `其余 ${remaining} 条历史对话`,
+            refId: req.refId,
+            overflow: {
+              kind: 'unified_project_sessions',
+              refId: req.refId,
+              offset: nextOffset,
+              remaining,
+            },
+            children: [],
+          }
+        : null;
+    return { nodes, nextOffset, remaining, overflowNode };
+  }
+
+  queryBranchArtifacts(options: BranchArtifactsQueryOptions): BranchArtifactsPageDTO {
+    const emptyPage: BranchArtifactsPageDTO = {
+      items: [],
+      groups: [],
+      totalArtifacts: 0,
+      totalGroups: 0,
+      offset: Math.max(0, options.offset ?? 0),
+      limit: Math.max(1, Math.min(500, options.limit ?? 60)),
+      hasMore: false,
+    };
+
+    const effectiveAgents = this.resolveEffectiveAgents(
+      options.branchKind === 'agent' && options.branchAgentType ? options.branchAgentType : options.agentFilter,
+      options.enabledAgents
+    );
+    const isCollectionScope =
+      options.branchKind === 'collection' ||
+      options.branchKind === 'folder' ||
+      (options.mode === 'collection' && options.branchKind === 'root');
+
+    if (!isCollectionScope && effectiveAgents.length === 0) {
+      return emptyPage;
+    }
+
+    let artifacts: ArtifactWithContext[] = [];
+
+    if (isCollectionScope) {
+      const collections = this.listCollections();
+      const targetCollectionIds =
+        options.branchKind === 'collection' && options.branchRefId
+          ? [options.branchRefId]
+          : options.branchCollectionId
+            ? [options.branchCollectionId]
+            : options.collectionId
+              ? [options.collectionId]
+              : collections.map((c) => c.id);
+
+      let allowedFolderIds: Set<string> | null = null;
+      if (options.branchKind === 'folder' && options.branchRefId) {
+        allowedFolderIds = new Set<string>([options.branchRefId]);
+        const colNodes = targetCollectionIds.flatMap((cid) => this.listCollectionNodes(cid));
+        let added = true;
+        while (added) {
+          added = false;
+          for (const f of colNodes) {
+            if (f.parentNodeId && allowedFolderIds.has(f.parentNodeId) && !allowedFolderIds.has(f.id)) {
+              allowedFolderIds.add(f.id);
+              added = true;
+            }
+          }
+        }
+      }
+
+      const directArtIds: string[] = [];
+      const sessionIds: string[] = [];
+      for (const cid of targetCollectionIds) {
+        for (const item of this.listCollectionItems(cid)) {
+          if (allowedFolderIds && (!item.nodeId || !allowedFolderIds.has(item.nodeId))) continue;
+          if (item.itemType === 'artifact') directArtIds.push(item.refId);
+          else sessionIds.push(item.refId);
+        }
+      }
+
+      const enabledSet = options.enabledAgents !== undefined ? new Set(options.enabledAgents) : null;
+      const deduped = new Map<string, ArtifactWithContext>();
+
+      if (directArtIds.length > 0) {
+        const directMap = this.getArtifactsWithContextByIds(directArtIds);
+        for (const art of directMap.values()) {
+          if (enabledSet && art.agents.length > 0 && !art.agents.some((ag) => enabledSet.has(ag))) continue;
+          if (this.filterArtifactMatch(art, options)) {
+            deduped.set(art.id, art);
+          }
+        }
+      }
+
+      for (const sid of new Set(sessionIds)) {
+        const sess = this.getSessionById(sid);
+        if (!sess) continue;
+        if (enabledSet && !enabledSet.has(sess.agentType)) continue;
+        for (const art of this.getSessionArtifactsList(sid, options)) {
+          if (!deduped.has(art.id)) {
+            deduped.set(art.id, art);
+          }
+        }
+      }
+
+      artifacts = Array.from(deduped.values());
+    } else {
+      // Standard agent / project / unified_project / session / root branch query (strictly deduplicated by artifact ID)
+      const where: string[] = [`e.agent_type IN (${effectiveAgents.map(() => '?').join(',')})`];
+      const params: Array<string | number> = [...effectiveAgents];
+
+      if (options.minConfidence && options.minConfidence > 0) {
+        where.push('e.confidence >= ?');
+        params.push(options.minConfidence);
+      }
+
+      if (options.branchKind === 'session') {
+        if (!options.branchRefId) return emptyPage;
+        where.push('e.session_id = ?');
+        params.push(options.branchRefId);
+      } else if (options.branchKind === 'project') {
+        if (!options.branchRefId) return emptyPage;
+        if (options.branchRefId.startsWith('unassigned_')) {
+          const ag = options.branchRefId.replace('unassigned_', '');
+          where.push('s.project_id IS NULL AND s.agent_type = ?');
+          params.push(ag);
+        } else {
+          where.push('s.project_id = ?');
+          params.push(options.branchRefId);
+        }
+      } else if (options.branchKind === 'unified_project') {
+        if (!options.branchRefId) return emptyPage;
+        where.push("COALESCE(NULLIF(p.unified_key, ''), NULLIF(s.cwd, ''), 'unassigned') = ?");
+        params.push(options.branchRefId);
+      }
+
+      const wantsNonProducedRoles =
+        options.roles !== undefined
+          ? options.roles.some((r) => r === 'reference' || r === 'process' || r === 'unknown')
+          : options.producedOnly === false;
+
+      const havingSql = wantsNonProducedRoles
+        ? ''
+        : `HAVING MAX(CASE
+             WHEN e.extraction_tier IN ('tier0_manifest', 'tier_doc_backfill')
+               OR e.event_type IN ('created', 'modified', 'generated_image', 'command_output', 'referenced')
+             THEN 1 ELSE 0 END) = 1`;
+
+      const rows = this.db
+        .prepare(`
+          SELECT
+            a.*,
+            COALESCE(GROUP_CONCAT(DISTINCT e.agent_type), '') AS agents_csv,
+            COUNT(DISTINCT e.session_id) AS session_count,
+            le.event_type AS latest_event_type,
+            COALESCE(le.confidence, MAX(e.confidence), 0) AS latest_confidence,
+            COALESCE(le.prompt_snippet, '') AS latest_prompt,
+            le.session_id AS latest_session_id,
+            COALESCE(ls.title, '') AS latest_session_title,
+            COALESCE(le.occurred_at_ms, MAX(e.occurred_at_ms), a.last_seen_ms) AS latest_occurred_at_ms
+          FROM artifact_events e
+          JOIN artifacts a ON a.id = e.artifact_id
+          JOIN sessions s ON s.id = e.session_id
+          LEFT JOIN projects p ON p.id = s.project_id
+          LEFT JOIN artifact_events le ON le.id = (
+            SELECT ae2.id FROM artifact_events ae2
+            WHERE ae2.artifact_id = a.id
+            ORDER BY ae2.occurred_at_ms DESC, ae2.confidence DESC
+            LIMIT 1
+          )
+          LEFT JOIN sessions ls ON ls.id = le.session_id
+          WHERE ${where.join(' AND ')}
+          GROUP BY a.id
+          ${havingSql}
+        `)
+        .all(...params) as Array<Record<string, unknown>>;
+
+      for (const r of rows) {
+        const art = this.mapArtifactWithContext(r);
+        if (this.filterArtifactMatch(art, options)) {
+          artifacts.push(art);
+        }
+      }
+    }
+
+    const sortBy = options.sortBy ?? 'time';
+    const sortDir = options.sortDir ?? (sortBy === 'name' ? 'asc' : 'desc');
+    const dirMul = sortDir === 'asc' ? 1 : -1;
+    const displayTime = (a: ArtifactWithContext) =>
+      a.mtimeMs > 0 ? a.mtimeMs : a.latestOccurredAtMs > 0 ? a.latestOccurredAtMs : a.lastSeenMs;
+
+    artifacts.sort((a, b) => {
+      if (sortBy === 'name') {
+        return zhCollator.compare(a.fileName, b.fileName) * dirMul || a.id.localeCompare(b.id);
+      }
+      if (sortBy === 'size') {
+        return (a.fileSize - b.fileSize) * dirMul || zhCollator.compare(a.fileName, b.fileName) || a.id.localeCompare(b.id);
+      }
+      return (
+        (displayTime(a) - displayTime(b)) * dirMul ||
+        zhCollator.compare(a.fileName, b.fileName) ||
+        a.id.localeCompare(b.id)
+      );
+    });
+
+    const mergeMultiFormat = options.mergeMultiFormat ?? true;
+    let groups: BranchArtifactGroupDTO[];
+    if (!mergeMultiFormat) {
+      groups = artifacts.map((a) => ({ key: a.id, primary: a, variants: [a] }));
+    } else {
+      const buckets = new Map<string, ArtifactWithContext[]>();
+      const order: string[] = [];
+      for (const art of artifacts) {
+        const k = art.groupId ? `grp:${art.groupId}` : `one:${art.id}`;
+        const existing = buckets.get(k);
+        if (existing) existing.push(art);
+        else {
+          buckets.set(k, [art]);
+          order.push(k);
+        }
+      }
+      groups = order.map((k) => {
+        const members = buckets.get(k)!;
+        if (members.length === 1) {
+          return { key: members[0].id, primary: members[0], variants: members };
+        }
+        const sortedMembers = [...members].sort((a, b) => {
+          const existDiff = (b.existsOnDisk ? 1 : 0) - (a.existsOnDisk ? 1 : 0);
+          if (existDiff !== 0) return existDiff;
+          const rankDiff = getFormatRank(a.ext) - getFormatRank(b.ext);
+          if (rankDiff !== 0) return rankDiff;
+          return (b.statusFlag === 'final' ? 1 : 0) - (a.statusFlag === 'final' ? 1 : 0);
+        });
+        return { key: k, primary: sortedMembers[0], variants: sortedMembers };
+      });
+    }
+
+    const offset = Math.max(0, options.offset ?? 0);
+    const limit = Math.max(1, Math.min(500, options.limit ?? 60));
+    let end = Math.min(groups.length, offset + limit);
+    if (options.ensureArtifactId) {
+      const targetIdx = groups.findIndex((g) => g.variants.some((v) => v.id === options.ensureArtifactId));
+      if (targetIdx >= end) {
+        end = Math.min(groups.length, targetIdx + 20);
+      }
+    }
+
+    const pagedGroups = groups.slice(offset, end);
+    const pagedItems = pagedGroups.flatMap((g) => g.variants);
+
+    return {
+      items: pagedItems,
+      groups: pagedGroups,
+      totalArtifacts: artifacts.length,
+      totalGroups: groups.length,
+      offset,
+      limit: end - offset,
+      hasMore: end < groups.length,
     };
   }
 
@@ -2129,25 +3296,7 @@ export class AtlasDatabase {
     );
     if (!trimmed && !hasExplicitFilter) return [];
 
-    // Over-fetch candidates before post-filtering so category/role filters still return up to `limit` hits
-    const candidateLimit = Math.max(limit * 8, 360);
-    let matchedIds: Array<{ artifact_id: string; snippet: string }> = [];
-
-    const appendRoleConds = (conds: string[], params: Array<string | number>) => {
-      if (roles && roles.length > 0) {
-        conds.push(`a.role IN (${roles.map(() => '?').join(',')})`);
-        params.push(...roles);
-      } else if (producedOnly) {
-        conds.push(
-          `(a.role = 'deliverable' OR (a.category IN ('code', 'other') AND a.role = 'support'))`
-        );
-      }
-    };
-
-    if (!trimmed) {
-      // Empty query with explicit category/role/agent filter -> browse recent matching artifacts directly
-      const conds: string[] = ['1=1'];
-      const params: Array<string | number> = [];
+    const buildFilterClauses = (conds: string[], params: Array<string | number>) => {
       if (categories && categories.length > 0) {
         conds.push(`a.category IN (${categories.map(() => '?').join(',')})`);
         params.push(...categories);
@@ -2158,114 +3307,163 @@ export class AtlasDatabase {
         );
         params.push(...effectiveAgents);
       }
-      appendRoleConds(conds, params);
-      params.push(candidateLimit);
-      matchedIds = this.db
+      if (roles && roles.length > 0) {
+        conds.push(`a.role IN (${roles.map(() => '?').join(',')})`);
+        params.push(...roles);
+      } else if (producedOnly) {
+        conds.push(
+          `(a.role = 'deliverable' OR (a.category IN ('code', 'other') AND a.role = 'support'))`
+        );
+      }
+    };
+
+    const matchedRows: Array<{ artifact_id: string; snippet: string }> = [];
+    const seenIds = new Set<string>();
+    const pushUnique = (rows: Array<{ artifact_id: string; snippet: string }>) => {
+      for (const r of rows) {
+        if (!seenIds.has(r.artifact_id)) {
+          seenIds.add(r.artifact_id);
+          matchedRows.push(r);
+          if (matchedRows.length >= limit) break;
+        }
+      }
+    };
+
+    if (!trimmed) {
+      const conds: string[] = ['1=1'];
+      const params: Array<string | number> = [];
+      buildFilterClauses(conds, params);
+      params.push(limit);
+      const rows = this.db
         .prepare(`
           SELECT a.id AS artifact_id, COALESCE(NULLIF(a.purpose, ''), a.canonical_path) AS snippet
           FROM artifacts a
           WHERE ${conds.join(' AND ')}
           ORDER BY CASE WHEN a.status_flag = 'final' THEN 0 ELSE 1 END,
-                   CASE WHEN a.mtime_ms > 0 THEN a.mtime_ms ELSE a.last_seen_ms END DESC
+                   CASE WHEN a.mtime_ms > 0 THEN a.mtime_ms ELSE a.last_seen_ms END DESC,
+                   a.id ASC
           LIMIT ?
         `)
         .all(...params) as Array<{ artifact_id: string; snippet: string }>;
+      pushUnique(rows);
     } else {
-      // Use FTS5 trigram for >= 3 chars, fallback to LIKE for 1-2 chars (trigram requires >= 3 chars)
+      const qLower = trimmed.toLowerCase();
+      // 1. FTS5 trigram path for >= 3 chars with inline artifact filters BEFORE LIMIT
       if (trimmed.length >= 3) {
-        const escaped = `"${trimmed.replace(/"/g, '""')}"`;
+        const escapedFts = `"${trimmed.replace(/"/g, '""')}"`;
+        const ftsConds: string[] = ['search_fts MATCH ?'];
+        const ftsParams: Array<string | number> = [escapedFts];
+        buildFilterClauses(ftsConds, ftsParams);
+        ftsParams.push(qLower, limit * 2);
         try {
-          matchedIds = this.db
+          const ftsRows = this.db
             .prepare(`
-              SELECT artifact_id,
+              SELECT search_fts.artifact_id AS artifact_id,
                      snippet(search_fts, -1, '【', '】', '…', 18) AS snippet
               FROM search_fts
-              WHERE search_fts MATCH ?
-              ORDER BY bm25(search_fts, 0, 6.0, 2.0, 3.0, 3.5, 4.0, 2.5, 5.0)
+              JOIN artifacts a ON a.id = search_fts.artifact_id
+              WHERE ${ftsConds.join(' AND ')}
+              ORDER BY CASE WHEN instr(lower(a.file_name), ?) > 0 THEN 0 ELSE 1 END,
+                       bm25(search_fts, 0, 6.0, 2.0, 3.0, 3.5, 4.0, 2.5, 5.0) ASC,
+                       CASE WHEN a.status_flag = 'final' THEN 0 ELSE 1 END,
+                       CASE WHEN a.mtime_ms > 0 THEN a.mtime_ms ELSE a.last_seen_ms END DESC,
+                       a.id ASC
               LIMIT ?
             `)
-            .all(escaped, candidateLimit) as Array<{ artifact_id: string; snippet: string }>;
+            .all(...ftsParams) as Array<{ artifact_id: string; snippet: string }>;
+          pushUnique(ftsRows);
         } catch {
-          matchedIds = [];
+          // Fallback to LIKE below
         }
       }
 
-      if (matchedIds.length === 0) {
-        const like = `%${trimmed}%`;
+      // 2. LIKE path (1-2 chars, literal wildcards/symbols, or empty FTS5 fallback)
+      if (matchedRows.length === 0) {
+        const like = `%${escapeLikePattern(trimmed)}%`;
+        const likeConds: string[] = [];
+        const likeParams: Array<string | number> = [];
+        buildFilterClauses(likeConds, likeParams);
+        const filterSql = likeConds.length > 0 ? `${likeConds.join(' AND ')} AND ` : '';
         const rows = this.db
           .prepare(`
-            SELECT DISTINCT a.id AS artifact_id,
-                   COALESCE(NULLIF(a.purpose, ''), e.prompt_snippet, a.canonical_path) AS snippet
+            SELECT
+              a.id AS artifact_id,
+              COALESCE(
+                NULLIF(a.user_note, ''),
+                NULLIF(a.purpose, ''),
+                (
+                  SELECT COALESCE(NULLIF(e2.prompt_snippet, ''), NULLIF(e2.agent_summary, ''), s2.title)
+                  FROM artifact_events e2
+                  LEFT JOIN sessions s2 ON s2.id = e2.session_id
+                  WHERE e2.artifact_id = a.id
+                    AND (
+                      e2.prompt_snippet LIKE ? ESCAPE '\\'
+                      OR e2.agent_summary LIKE ? ESCAPE '\\'
+                      OR s2.title LIKE ? ESCAPE '\\'
+                    )
+                  ORDER BY e2.occurred_at_ms DESC
+                  LIMIT 1
+                ),
+                a.canonical_path
+              ) AS snippet
             FROM artifacts a
-            LEFT JOIN artifact_events e ON e.artifact_id = a.id
-            LEFT JOIN sessions s ON s.id = e.session_id
-            WHERE a.file_name LIKE ?
-               OR a.canonical_path LIKE ?
-               OR a.user_note LIKE ?
-               OR a.purpose LIKE ?
-               OR e.prompt_snippet LIKE ?
-               OR e.agent_summary LIKE ?
-               OR s.title LIKE ?
-            ORDER BY CASE WHEN a.mtime_ms > 0 THEN a.mtime_ms ELSE a.last_seen_ms END DESC
+            WHERE ${filterSql}(
+              a.file_name LIKE ? ESCAPE '\\'
+              OR a.canonical_path LIKE ? ESCAPE '\\'
+              OR a.user_note LIKE ? ESCAPE '\\'
+              OR a.purpose LIKE ? ESCAPE '\\'
+              OR EXISTS (
+                SELECT 1
+                FROM artifact_events e
+                LEFT JOIN sessions s ON s.id = e.session_id
+                WHERE e.artifact_id = a.id
+                  AND (
+                    e.prompt_snippet LIKE ? ESCAPE '\\'
+                    OR e.agent_summary LIKE ? ESCAPE '\\'
+                    OR s.title LIKE ? ESCAPE '\\'
+                  )
+              )
+            )
+            ORDER BY
+              CASE
+                WHEN a.file_name LIKE ? ESCAPE '\\' THEN 0
+                WHEN a.user_note LIKE ? ESCAPE '\\' OR a.purpose LIKE ? ESCAPE '\\' THEN 1
+                ELSE 2
+              END,
+              CASE WHEN a.status_flag = 'final' THEN 0 ELSE 1 END,
+              CASE WHEN a.mtime_ms > 0 THEN a.mtime_ms ELSE a.last_seen_ms END DESC,
+              a.id ASC
             LIMIT ?
           `)
-          .all(like, like, like, like, like, like, like, candidateLimit) as Array<{ artifact_id: string; snippet: string }>;
-        matchedIds = rows;
+          .all(
+            like,
+            like,
+            like,
+            ...likeParams,
+            like,
+            like,
+            like,
+            like,
+            like,
+            like,
+            like,
+            like,
+            like,
+            like,
+            limit
+          ) as Array<{ artifact_id: string; snippet: string }>;
+        pushUnique(rows);
       }
     }
 
-    if (matchedIds.length === 0) return [];
+    if (matchedRows.length === 0) return [];
 
-    const snippetMap = new Map(matchedIds.map((r) => [r.artifact_id, r.snippet]));
-    const placeholders = matchedIds.map(() => '?').join(',');
-    const filterConds: string[] = [`a.id IN (${placeholders})`];
-    const filterParams: Array<string | number> = matchedIds.map((r) => r.artifact_id);
-
-    if (categories && categories.length > 0) {
-      filterConds.push(`a.category IN (${categories.map(() => '?').join(',')})`);
-      filterParams.push(...categories);
-    }
-    if (hasAgentRestriction) {
-      filterConds.push(
-        `EXISTS (SELECT 1 FROM artifact_events ae WHERE ae.artifact_id = a.id AND ae.agent_type IN (${effectiveAgents.map(() => '?').join(',')}))`
-      );
-      filterParams.push(...effectiveAgents);
-    }
-    appendRoleConds(filterConds, filterParams);
-
-    const rows = this.db
-      .prepare(`
-        SELECT
-          a.*,
-          COALESCE((SELECT GROUP_CONCAT(DISTINCT ae.agent_type) FROM artifact_events ae WHERE ae.artifact_id = a.id), '') AS agents_csv,
-          (SELECT COUNT(DISTINCT ae.session_id) FROM artifact_events ae WHERE ae.artifact_id = a.id) AS session_count,
-          le.event_type AS latest_event_type,
-          COALESCE(le.confidence, 0) AS latest_confidence,
-          COALESCE(le.prompt_snippet, '') AS latest_prompt,
-          le.session_id AS latest_session_id,
-          COALESCE(ls.title, '') AS latest_session_title,
-          COALESCE(le.occurred_at_ms, a.last_seen_ms) AS latest_occurred_at_ms
-        FROM artifacts a
-        LEFT JOIN artifact_events le ON le.id = (
-          SELECT ae2.id FROM artifact_events ae2
-          WHERE ae2.artifact_id = a.id
-          ORDER BY ae2.occurred_at_ms DESC
-          LIMIT 1
-        )
-        LEFT JOIN sessions ls ON ls.id = le.session_id
-        WHERE ${filterConds.join(' AND ')}
-      `)
-      .all(...filterParams) as Array<Record<string, unknown>>;
-
-    const artMap = new Map<string, ArtifactWithContext>();
-    for (const r of rows) {
-      const a = this.mapArtifactWithContext(r);
-      artMap.set(a.id, a);
-    }
+    const snippetMap = new Map(matchedRows.map((r) => [r.artifact_id, r.snippet]));
+    const artMap = this.getArtifactsWithContextByIds(matchedRows.map((r) => r.artifact_id));
 
     const qLower = trimmed.toLowerCase();
     const results: SearchResultDTO[] = [];
-    for (const m of matchedIds) {
+    for (const m of matchedRows) {
       const art = artMap.get(m.artifact_id);
       if (!art) continue;
       let matchedIn: SearchResultDTO['matchedIn'] = 'prompt';
@@ -2394,35 +3592,67 @@ export class AtlasDatabase {
     note?: string;
   }): CollectionItemRecord {
     const now = Date.now();
-    const id = stableId('citem', input.collectionId, input.nodeId ?? 'root', input.itemType, input.refId);
+    const nodeId = input.nodeId ?? null;
+    const customLabel = input.customLabel?.trim() ?? '';
+    const note = input.note?.trim() ?? '';
+
+    const existing = (
+      nodeId === null
+        ? this.db
+            .prepare(
+              'SELECT * FROM collection_items WHERE collection_id = ? AND node_id IS NULL AND item_type = ? AND ref_id = ?'
+            )
+            .get(input.collectionId, input.itemType, input.refId)
+        : this.db
+            .prepare(
+              'SELECT * FROM collection_items WHERE collection_id = ? AND node_id = ? AND item_type = ? AND ref_id = ?'
+            )
+            .get(input.collectionId, nodeId, input.itemType, input.refId)
+    ) as Record<string, unknown> | undefined;
+
+    if (existing) {
+      const existingId = String(existing.id);
+      const nextLabel = customLabel || String(existing.custom_label ?? '');
+      const nextNote = note || String(existing.note ?? '');
+      this.db
+        .prepare('UPDATE collection_items SET custom_label = ?, note = ? WHERE id = ?')
+        .run(nextLabel, nextNote, existingId);
+      this.db.prepare('UPDATE collections SET updated_at_ms = ? WHERE id = ?').run(now, input.collectionId);
+      return {
+        id: existingId,
+        collectionId: String(existing.collection_id),
+        nodeId,
+        itemType: String(existing.item_type) as 'artifact' | 'session',
+        refId: String(existing.ref_id),
+        customLabel: nextLabel,
+        note: nextNote,
+        sortOrder: Number(existing.sort_order ?? 0),
+        createdAtMs: Number(existing.created_at_ms ?? now),
+      };
+    }
+
+    let id = stableId('citem', input.collectionId, nodeId ?? 'root', input.itemType, input.refId);
+    const idUsed = this.db.prepare('SELECT 1 FROM collection_items WHERE id = ?').get(id);
+    if (idUsed) {
+      id = stableId('citem', input.collectionId, nodeId ?? 'root', input.itemType, input.refId, String(now));
+    }
+
     this.db
       .prepare(
         `INSERT INTO collection_items (
            id, collection_id, node_id, item_type, ref_id, custom_label, note, sort_order, created_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-         ON CONFLICT(collection_id, node_id, item_type, ref_id) DO UPDATE SET
-           custom_label = CASE WHEN excluded.custom_label <> '' THEN excluded.custom_label ELSE collection_items.custom_label END,
-           note = CASE WHEN excluded.note <> '' THEN excluded.note ELSE collection_items.note END`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
       )
-      .run(
-        id,
-        input.collectionId,
-        input.nodeId ?? null,
-        input.itemType,
-        input.refId,
-        input.customLabel?.trim() ?? '',
-        input.note?.trim() ?? '',
-        now
-      );
+      .run(id, input.collectionId, nodeId, input.itemType, input.refId, customLabel, note, now);
     this.db.prepare('UPDATE collections SET updated_at_ms = ? WHERE id = ?').run(now, input.collectionId);
     return {
       id,
       collectionId: input.collectionId,
-      nodeId: input.nodeId ?? null,
+      nodeId,
       itemType: input.itemType,
       refId: input.refId,
-      customLabel: input.customLabel?.trim() ?? '',
-      note: input.note?.trim() ?? '',
+      customLabel,
+      note,
       sortOrder: 0,
       createdAtMs: now,
     };

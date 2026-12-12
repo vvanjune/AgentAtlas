@@ -8,6 +8,7 @@ import {
   isPathWithin,
   isAcquiredReferencePath,
   isProcessOrIntermediateArtifact,
+  normalizeFilePath,
   stableId,
   truncateSnippet,
   type AgentSyncStats,
@@ -60,6 +61,7 @@ export class CodexAdapter implements AgentAdapter {
     const stateDb = openExternalSqliteReadOnly(statePath);
     if (!stateDb) {
       stats.error = `无法只读打开 ${statePath}`;
+      if (fs.existsSync(statePath)) stats.errorCount = 1;
       stats.durationMs = Date.now() - started;
       return stats;
     }
@@ -128,9 +130,9 @@ export class CodexAdapter implements AgentAdapter {
             const displayName = String(r.name || unified.displayName || 'Codex Project').trim();
             projectIdMap.set(extId, localId);
             for (const rp of roots) {
-              rootPathToProjectId.set(path.normalize(rp), localId);
+              rootPathToProjectId.set(pathLookupKey(rp), localId);
             }
-            ctx.db.upsertProject({
+            if (ctx.db.upsertProject({
               id: localId,
               agentType: 'codex',
               externalId: extId,
@@ -139,8 +141,9 @@ export class CodexAdapter implements AgentAdapter {
               unifiedKey: primaryRoot ? unified.unifiedKey : `codex_project:${extId}`,
               createdAtMs: parseTimestampMs(r.created_at_ms, started),
               updatedAtMs: parseTimestampMs(r.updated_at_ms, started),
-            });
-            stats.projectsIndexed++;
+            })) {
+              stats.projectsIndexed++;
+            }
           }
         } catch {
           // Optional table
@@ -149,13 +152,13 @@ export class CodexAdapter implements AgentAdapter {
         // 1b. .codex-global-state.sqlite local-projects (maps local-* & g-p-* IDs -> human names like "画图", "日常对话", "重大专项数据整理")
         for (const lp of globalState.localProjects.values()) {
           const primaryRoot = lp.rootPaths[0] || '';
-          const normalizedPrimary = primaryRoot ? path.normalize(primaryRoot) : '';
+          const normalizedPrimary = primaryRoot ? pathLookupKey(primaryRoot) : '';
           // Reuse existing formal project if sharing the same rootPath
           const existingByRoot = normalizedPrimary ? rootPathToProjectId.get(normalizedPrimary) : undefined;
           if (existingByRoot) {
             projectIdMap.set(lp.id, existingByRoot);
             if (lp.chatGptProjectId) projectIdMap.set(lp.chatGptProjectId, existingByRoot);
-            for (const rp of lp.rootPaths) rootPathToProjectId.set(path.normalize(rp), existingByRoot);
+            for (const rp of lp.rootPaths) rootPathToProjectId.set(pathLookupKey(rp), existingByRoot);
             continue;
           }
 
@@ -164,9 +167,9 @@ export class CodexAdapter implements AgentAdapter {
           projectIdMap.set(lp.id, localId);
           if (lp.chatGptProjectId) projectIdMap.set(lp.chatGptProjectId, localId);
           for (const rp of lp.rootPaths) {
-            rootPathToProjectId.set(path.normalize(rp), localId);
+            rootPathToProjectId.set(pathLookupKey(rp), localId);
           }
-          ctx.db.upsertProject({
+          if (ctx.db.upsertProject({
             id: localId,
             agentType: 'codex',
             externalId: lp.id,
@@ -175,8 +178,9 @@ export class CodexAdapter implements AgentAdapter {
             unifiedKey: primaryRoot ? unified.unifiedKey : `codex_project:${lp.id}`,
             createdAtMs: lp.createdAtMs || started,
             updatedAtMs: lp.updatedAtMs || started,
-          });
-          stats.projectsIndexed++;
+          })) {
+            stats.projectsIndexed++;
+          }
         }
       });
 
@@ -331,9 +335,9 @@ export class CodexAdapter implements AgentAdapter {
               projectId = stableId('proj', 'codex', 'cwd', unified.unifiedKey);
               cwdProjectCache.set(unified.unifiedKey, projectId);
               const customLabel =
-                globalState.workspaceRootLabels.get(path.normalize(unified.rootPath)) ||
-                globalState.workspaceRootLabels.get(normCwd);
-              ctx.db.upsertProject({
+                globalState.workspaceRootLabels.get(pathLookupKey(unified.rootPath)) ||
+                globalState.workspaceRootLabels.get(pathLookupKey(normCwd));
+              if (ctx.db.upsertProject({
                 id: projectId,
                 agentType: 'codex',
                 externalId: unified.unifiedKey,
@@ -342,8 +346,9 @@ export class CodexAdapter implements AgentAdapter {
                 unifiedKey: unified.unifiedKey,
                 createdAtMs,
                 updatedAtMs,
-              });
-              stats.projectsIndexed++;
+              })) {
+                stats.projectsIndexed++;
+              }
             }
           }
 
@@ -362,7 +367,8 @@ export class CodexAdapter implements AgentAdapter {
             (descTitle ? truncateSnippet(descTitle, 52) : '') ||
             cleanCodexTitle(rawTitle, String(r.first_user_message || ''), String(r.preview || ''));
 
-          ctx.db.upsertSession({
+          stats.scannedSessions = (stats.scannedSessions ?? 0) + 1;
+          if (ctx.db.upsertSession({
             id: sessionId,
             agentType: 'codex',
             externalId: extId,
@@ -375,8 +381,9 @@ export class CodexAdapter implements AgentAdapter {
             archived: Boolean(r.archived),
             createdAtMs,
             updatedAtMs,
-          });
-          stats.sessionsIndexed++;
+          })) {
+            stats.sessionsIndexed++;
+          }
 
           if (prevWm !== checkpoint) {
             threadsToSync.push({
@@ -407,26 +414,33 @@ export class CodexAdapter implements AgentAdapter {
       const selectItemsStmt = historyDb
         ? historyDb.prepare(
             `SELECT turn_id, item_id, item_type, created_at_ms,
-                    COALESCE(json_extract(item_json, '$.phase'), '') AS phase,
-                    COALESCE(json_extract(item_json, '$.status'), '') AS status,
-                    CASE item_type
-                      WHEN 'userMessage' THEN COALESCE(json_extract(item_json, '$.content[0].text'), '')
-                      WHEN 'agentMessage' THEN COALESCE(json_extract(item_json, '$.text'), '')
-                      WHEN 'imageView' THEN COALESCE(json_extract(item_json, '$.path'), '')
-                      WHEN 'imageGeneration' THEN COALESCE(json_extract(item_json, '$.savedPath'), '')
-                      WHEN 'commandExecution' THEN COALESCE(json_extract(item_json, '$.command'), '')
-                      WHEN 'fileChange' THEN item_json
-                      ELSE ''
-                    END AS primary_val,
-                    CASE item_type
-                      WHEN 'imageGeneration' THEN COALESCE(substr(json_extract(item_json, '$.revisedPrompt'), 1, 600), '')
-                      WHEN 'commandExecution' THEN COALESCE(json_extract(item_json, '$.cwd'), '')
-                      ELSE ''
-                    END AS extra1,
-                    CASE item_type
-                      WHEN 'commandExecution' THEN COALESCE(substr(json_extract(item_json, '$.aggregatedOutput'), 1, 6000), '') || char(10) || COALESCE(substr(json_extract(item_json, '$.aggregatedOutput'), -6000), '')
-                      ELSE ''
-                    END AS extra2
+                    json_valid(item_json) AS item_valid,
+                    CASE WHEN json_valid(item_json) = 1 THEN COALESCE(json_extract(item_json, '$.phase'), '') ELSE '' END AS phase,
+                    CASE WHEN json_valid(item_json) = 1 THEN COALESCE(json_extract(item_json, '$.status'), '') ELSE '' END AS status,
+                    CASE WHEN json_valid(item_json) = 1 THEN
+                      CASE item_type
+                        WHEN 'userMessage' THEN COALESCE(json_extract(item_json, '$.content[0].text'), '')
+                        WHEN 'agentMessage' THEN COALESCE(json_extract(item_json, '$.text'), '')
+                        WHEN 'imageView' THEN COALESCE(json_extract(item_json, '$.path'), '')
+                        WHEN 'imageGeneration' THEN COALESCE(json_extract(item_json, '$.savedPath'), '')
+                        WHEN 'commandExecution' THEN COALESCE(json_extract(item_json, '$.command'), '')
+                        WHEN 'fileChange' THEN item_json
+                        ELSE ''
+                      END
+                    ELSE '' END AS primary_val,
+                    CASE WHEN json_valid(item_json) = 1 THEN
+                      CASE item_type
+                        WHEN 'imageGeneration' THEN COALESCE(substr(json_extract(item_json, '$.revisedPrompt'), 1, 600), '')
+                        WHEN 'commandExecution' THEN COALESCE(json_extract(item_json, '$.cwd'), '')
+                        ELSE ''
+                      END
+                    ELSE '' END AS extra1,
+                    CASE WHEN json_valid(item_json) = 1 THEN
+                      CASE item_type
+                        WHEN 'commandExecution' THEN COALESCE(substr(json_extract(item_json, '$.aggregatedOutput'), 1, 6000), '') || char(10) || COALESCE(substr(json_extract(item_json, '$.aggregatedOutput'), -6000), '')
+                        ELSE ''
+                      END
+                    ELSE '' END AS extra2
              FROM thread_items
              WHERE thread_id = ?
                AND item_type IN ('userMessage', 'agentMessage', 'fileChange', 'commandExecution', 'imageGeneration', 'imageView')
@@ -435,6 +449,8 @@ export class CodexAdapter implements AgentAdapter {
         : null;
 
       let processed = 0;
+      let totalItemErrors = 0;
+      const errorMessages: string[] = [];
       const BATCH_SIZE = 40;
 
       for (let i = 0; i < threadsToSync.length; i += BATCH_SIZE) {
@@ -442,31 +458,64 @@ export class CodexAdapter implements AgentAdapter {
 
         ctx.db.runInTransaction(() => {
           for (const thread of batch) {
-            let itemCount = 0;
-            if (selectItemsStmt) {
-              const items = selectItemsStmt.all(thread.externalId) as Array<{
-                turn_id: string;
-                item_id: string;
-                item_type: string;
-                created_at_ms: number;
-                primary_val: string;
-                extra1: string;
-                extra2: string;
-                phase: string;
-                status: string;
-              }>;
-              itemCount = items.length;
-              if (items.length > 0) {
-                this.processHistoryItems(ctx, thread, items, stats);
+            ctx.db.db.exec('SAVEPOINT codex_thread');
+            let threadCorruptCount = 0;
+            let threadErrorMsg: string | null = null;
+            try {
+              let itemCount = 0;
+              if (selectItemsStmt) {
+                const rawItems = selectItemsStmt.all(thread.externalId) as Array<{
+                  turn_id: string;
+                  item_id: string;
+                  item_type: string;
+                  created_at_ms: number;
+                  item_valid: number;
+                  primary_val: string;
+                  extra1: string;
+                  extra2: string;
+                  phase: string;
+                  status: string;
+                }>;
+                itemCount = rawItems.length;
+                const validItems = rawItems.filter((it) => {
+                  if (it.item_valid !== 1) {
+                    threadCorruptCount++;
+                    return false;
+                  }
+                  return true;
+                });
+                if (validItems.length > 0) {
+                  threadCorruptCount += this.processHistoryItems(ctx, thread, validItems, stats);
+                }
               }
+
+              // Fallback to rollout jsonl if history sqlite had no projection for this thread
+              if (itemCount === 0 && thread.rolloutPath && fs.existsSync(thread.rolloutPath)) {
+                this.processRolloutJsonl(ctx, thread, stats);
+              }
+
+              ctx.db.db.exec('RELEASE SAVEPOINT codex_thread');
+            } catch (err) {
+              try {
+                ctx.db.db.exec('ROLLBACK TO SAVEPOINT codex_thread');
+                ctx.db.db.exec('RELEASE SAVEPOINT codex_thread');
+              } catch {
+                // ignore savepoint cleanup failure
+              }
+              threadCorruptCount++;
+              threadErrorMsg = err instanceof Error ? err.message : String(err);
             }
 
-            // Fallback to rollout jsonl if history sqlite had no projection for this thread
-            if (itemCount === 0 && thread.rolloutPath && fs.existsSync(thread.rolloutPath)) {
-              this.processRolloutJsonl(ctx, thread, stats);
+            if (threadCorruptCount === 0 && !threadErrorMsg) {
+              ctx.db.setWatermark(`codex:thread:${thread.externalId}`, thread.checkpoint);
+            } else {
+              totalItemErrors += threadCorruptCount;
+              errorMessages.push(
+                threadErrorMsg
+                  ? `${thread.externalId}: ${threadErrorMsg}`
+                  : `${thread.externalId}: ${threadCorruptCount} 条损坏记录`
+              );
             }
-
-            ctx.db.setWatermark(`codex:thread:${thread.externalId}`, thread.checkpoint);
             processed++;
           }
         });
@@ -478,6 +527,11 @@ export class CodexAdapter implements AgentAdapter {
           processed,
           total,
         });
+      }
+
+      if (totalItemErrors > 0) {
+        stats.errorCount = totalItemErrors;
+        stats.error = `Codex 遇到 ${totalItemErrors} 条损坏或异常记录（${errorMessages.slice(0, 3).join('；')}）`;
       }
 
       // 5. Scan standalone generated_images directory for anything unlinked
@@ -513,26 +567,23 @@ export class CodexAdapter implements AgentAdapter {
       status: string;
     }>,
     stats: AgentSyncStats
-  ): void {
+  ): number {
     const turnPrompts = new Map<string, string>();
     const turnSummaries = new Map<string, string>();
     const userInputPaths = new Set<string>();
     const explicitlyProducedPaths = new Set<string>();
+    const normPath = (raw: string): string =>
+      normalizeFilePath(raw, thread.cwd) ??
+      (path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(thread.cwd || '', raw));
 
-    // Collect paths the user themselves handed to Codex in prompts (input/reference materials)
-    for (const p of extractPathsFromText(thread.firstPrompt, thread.cwd, false)) {
-      userInputPaths.add(p);
-    }
-
+    let hasUserMessages = false;
     for (const row of items) {
       if (row.item_type === 'userMessage') {
         const text = String(row.primary_val ?? '').trim();
         if (text) {
+          hasUserMessages = true;
           if (!turnPrompts.has(row.turn_id)) {
             turnPrompts.set(row.turn_id, text);
-          }
-          for (const p of extractPathsFromText(text, thread.cwd, false)) {
-            userInputPaths.add(p);
           }
         }
       } else if (row.item_type === 'agentMessage' && row.phase !== 'commentary') {
@@ -543,11 +594,32 @@ export class CodexAdapter implements AgentAdapter {
       }
     }
 
+    // Seed initial user inputs from firstPrompt only when no userMessage items exist (otherwise chronological loop handles them)
+    if (!hasUserMessages && thread.firstPrompt) {
+      for (const p of extractPathsFromText(thread.firstPrompt, thread.cwd, false)) {
+        userInputPaths.add(normPath(p));
+      }
+    }
+
     let lastPrompt = thread.firstPrompt;
+    let corruptCount = 0;
     const sessionScriptsByTurn = new Map<string, Array<{ artId: string; path: string }>>();
 
     for (const row of items) {
-      if (row.item_type === 'userMessage') continue;
+      if (row.item_type === 'userMessage') {
+        const text = String(row.primary_val ?? '').trim();
+        if (text) {
+          lastPrompt = text;
+          // Chronologically record user-provided paths ONLY if not already produced/delivered earlier in this session
+          for (const p of extractPathsFromText(text, thread.cwd, false)) {
+            const np = normPath(p);
+            if (!explicitlyProducedPaths.has(np)) {
+              userInputPaths.add(np);
+            }
+          }
+        }
+        continue;
+      }
 
       const ts = parseTimestampMs(row.created_at_ms, thread.updatedAtMs);
       const prompt = turnPrompts.get(row.turn_id) || lastPrompt;
@@ -559,6 +631,7 @@ export class CodexAdapter implements AgentAdapter {
         try {
           data = JSON.parse(row.primary_val) as Record<string, unknown>;
         } catch {
+          corruptCount++;
           continue;
         }
         const changes = Array.isArray(data.changes) ? (data.changes as Array<Record<string, unknown>>) : [];
@@ -588,7 +661,7 @@ export class CodexAdapter implements AgentAdapter {
 
           if (artId) {
             stats.eventsIndexed++;
-            const resolved = path.isAbsolute(effectivePath) ? effectivePath : path.resolve(thread.cwd || '', effectivePath);
+            const resolved = normPath(effectivePath);
             explicitlyProducedPaths.add(resolved);
             const list = sessionScriptsByTurn.get(row.turn_id) ?? [];
             list.push({ artId, path: resolved });
@@ -613,6 +686,7 @@ export class CodexAdapter implements AgentAdapter {
                 eventDiscriminator: `script_${row.item_id}_${path.basename(outPath)}`,
               });
               if (outId) {
+                explicitlyProducedPaths.add(normPath(outPath));
                 ctx.db.upsertLineage({
                   sourceArtifactId: artId,
                   targetArtifactId: outId,
@@ -626,7 +700,7 @@ export class CodexAdapter implements AgentAdapter {
       } else if (row.item_type === 'imageGeneration') {
         const savedPath = String(row.primary_val ?? '').trim();
         if (savedPath) {
-          ctx.recordArtifact({
+          const genId = ctx.recordArtifact({
             rawPath: savedPath,
             baseCwd: thread.cwd,
             sessionId: thread.sessionId,
@@ -639,6 +713,7 @@ export class CodexAdapter implements AgentAdapter {
             occurredAtMs: ts,
             eventDiscriminator: row.item_id,
           });
+          if (genId) explicitlyProducedPaths.add(normPath(savedPath));
         }
       } else if (row.item_type === 'imageView') {
         const imgPath = String(row.primary_val ?? '').trim();
@@ -681,7 +756,7 @@ export class CodexAdapter implements AgentAdapter {
             eventDiscriminator: `cmd_${row.item_id}_${path.basename(p)}`,
             turnId: row.turn_id,
           });
-          if (outId) explicitlyProducedPaths.add(p);
+          if (outId) explicitlyProducedPaths.add(normPath(p));
           if (outId && turnScripts.length > 0) {
             for (const sc of turnScripts) {
               ctx.db.upsertLineage({
@@ -707,13 +782,17 @@ export class CodexAdapter implements AgentAdapter {
                 explicitlyProducedPaths,
               })
             : new Set<string>();
+        for (const dp of deliveredReplyPaths) {
+          explicitlyProducedPaths.add(normPath(dp));
+        }
         const refs = extractPathsFromText(text, thread.cwd, true);
         for (const p of refs) {
+          const np = normPath(p);
           // Files already recorded as final-reply delivery attachments do not need a duplicate generic ref event.
-          if (deliveredReplyPaths.has(p)) continue;
+          if (deliveredReplyPaths.has(p) || deliveredReplyPaths.has(np)) continue;
           // If the user themselves supplied this path in a prompt and the agent never explicitly wrote it,
           // treat the mention in agentMessage as 'viewed' (input material), not an AI-generated artifact.
-          const isUserSuppliedInput = userInputPaths.has(p) && !explicitlyProducedPaths.has(p);
+          const isUserSuppliedInput = userInputPaths.has(np) && !explicitlyProducedPaths.has(np);
           const onlyMentioned = row.phase === 'commentary' || isUserSuppliedInput;
           const discriminator = `ref_${row.item_id}_${path.basename(p)}`;
           const artifactId = ctx.recordArtifact({
@@ -740,6 +819,7 @@ export class CodexAdapter implements AgentAdapter {
       }
     }
 
+    return corruptCount;
   }
 
   private recordReplyDelivery(
@@ -755,8 +835,13 @@ export class CodexAdapter implements AgentAdapter {
     const keep = new Set<string>();
     const deliveredPaths = new Set<string>();
     const roles = new Map<string, 'deliverable' | 'support'>();
+    const normPath = (raw: string): string =>
+      normalizeFilePath(raw, thread.cwd) ??
+      (path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(thread.cwd || '', raw));
+
     for (const file of paths) {
-      if (reply.userInputPaths.has(file) && !reply.explicitlyProducedPaths.has(file)) continue;
+      const nf = normPath(file);
+      if ((reply.userInputPaths.has(file) || reply.userInputPaths.has(nf)) && !reply.explicitlyProducedPaths.has(file) && !reply.explicitlyProducedPaths.has(nf)) continue;
       const art = ctx.db.getArtifactByPath(file);
       if (!art && !fs.existsSync(file)) continue;
       const { category } = classifyFile(file);
@@ -858,6 +943,7 @@ export class CodexAdapter implements AgentAdapter {
     const fallbackProjId = stableId('proj', 'codex', 'generated_images');
     const fallbackSessId = stableId('sess', 'codex', 'generated_images_bucket');
     let createdFallback = false;
+    let recordedAny = false;
 
     ctx.db.runInTransaction(() => {
       for (const e of entries) {
@@ -877,7 +963,7 @@ export class CodexAdapter implements AgentAdapter {
         }
 
         if (!linked && !createdFallback) {
-          ctx.db.upsertProject({
+          if (ctx.db.upsertProject({
             id: fallbackProjId,
             agentType: 'codex',
             externalId: 'generated_images',
@@ -886,8 +972,10 @@ export class CodexAdapter implements AgentAdapter {
             unifiedKey: genDir,
             createdAtMs: mtime,
             updatedAtMs: mtime,
-          });
-          ctx.db.upsertSession({
+          })) {
+            _stats.projectsIndexed++;
+          }
+          if (ctx.db.upsertSession({
             id: fallbackSessId,
             agentType: 'codex',
             externalId: 'generated_images_bucket',
@@ -900,11 +988,13 @@ export class CodexAdapter implements AgentAdapter {
             archived: false,
             createdAtMs: mtime,
             updatedAtMs: mtime,
-          });
+          })) {
+            _stats.sessionsIndexed++;
+          }
           createdFallback = true;
         }
 
-        ctx.recordArtifact({
+        const artId = ctx.recordArtifact({
           rawPath: fullPath,
           baseCwd: genDir,
           sessionId: linked ? candidateSession : fallbackSessId,
@@ -916,8 +1006,11 @@ export class CodexAdapter implements AgentAdapter {
           occurredAtMs: mtime,
           eventDiscriminator: `genimg_${e.name}`,
         });
+        if (artId) recordedAny = true;
       }
-      ctx.db.setWatermark(wmKey, String(Date.now()));
+      if (recordedAny || !ctx.db.getWatermark(wmKey)) {
+        ctx.db.setWatermark(wmKey, String(Date.now()));
+      }
     });
   }
 }
@@ -1028,7 +1121,7 @@ function loadCodexGlobalStateMeta(globalStatePath: string, sessionIndexPath: str
       } else if (r.key.includes('electron-workspace-root-labels') && parsed && typeof parsed === 'object') {
         for (const [rootPath, label] of Object.entries(parsed as Record<string, unknown>)) {
           if (typeof label === 'string' && label.trim()) {
-            meta.workspaceRootLabels.set(path.normalize(rootPath), label.trim());
+            meta.workspaceRootLabels.set(pathLookupKey(rootPath), label.trim());
           }
         }
       }
@@ -1040,6 +1133,11 @@ function loadCodexGlobalStateMeta(globalStatePath: string, sessionIndexPath: str
   }
 
   return meta;
+}
+
+function pathLookupKey(rawPath: string): string {
+  const norm = path.normalize(rawPath);
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
 }
 
 function stripCodexInjectedHeaders(raw: string): string {
@@ -1056,7 +1154,7 @@ function stripCodexInjectedHeaders(raw: string): string {
     }
     if (
       /^#{1,3}\s*(Files mentioned by the user|Referenced ChatGPT|Referenced chats|Context|My request for Codex)/i.test(t) ||
-      /^##\s+[^:\n]{1,120}:\s*\/Users\//.test(t) ||
+      /^##\s+[^:\n]{1,120}:\s*(?:\/Users\/|[A-Za-z]:[\\/])/.test(t) ||
       /^This is an untrusted ChatGPT conversation/i.test(t) ||
       /^These are live references/i.test(t) ||
       /^<(environment_context|INSTRUCTIONS|user_instructions|collaboration_mode|turn_aborted)/i.test(t)
@@ -1067,7 +1165,7 @@ function stripCodexInjectedHeaders(raw: string): string {
     if (skippingBlock) {
       if (
         /^[-*•]\s/.test(t) ||
-        /^`?\/Users\//.test(t) ||
+        /^`?(?:\/Users\/|[A-Za-z]:[\\/])/.test(t) ||
         /^##\s/.test(t) ||
         /^<\/?(environment_context|INSTRUCTIONS|cwd|shell|approval_policy|sandbox_mode)/i.test(t) ||
         /^Title:|^Summary:|^Conversation ID:|^Thread ID:|^Path:/i.test(t)
@@ -1098,3 +1196,5 @@ function cleanCodexPreview(raw: string): string {
   const cleaned = stripCodexInjectedHeaders(raw);
   return truncateSnippet(cleaned || raw, 220);
 }
+
+

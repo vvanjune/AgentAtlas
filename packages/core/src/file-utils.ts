@@ -163,14 +163,24 @@ export function normalizeFilePath(rawInput: string, baseCwd?: string): string | 
   let cleaned = rawInput.trim().replace(/^['"`]|['"`]$/g, '');
   if (!cleaned) return null;
 
+  // Strip Windows extended-length path prefixes (\\?\C:\... or \\?\UNC\server\share)
+  if (cleaned.startsWith('\\\\?\\UNC\\')) {
+    cleaned = '\\\\' + cleaned.slice(8);
+  } else if (/^\\\\\?\\[A-Za-z]:/.test(cleaned)) {
+    cleaned = cleaned.slice(4);
+  }
+
   // Handle file:// URIs
   if (cleaned.startsWith('file://')) {
     try {
       cleaned = fileURLToPath(cleaned);
     } catch {
-      cleaned = decodeURIComponent(cleaned.replace(/^file:\/\//, ''));
+      return null;
     }
   }
+
+  // Markdown destinations can use /C:/... on Windows.
+  if (process.platform === 'win32' && /^\/[a-z]:[\\/]/i.test(cleaned)) cleaned = cleaned.slice(1);
 
   // Strip trailing punctuation often captured from markdown/logs
   cleaned = cleaned.replace(/[),.;:]+$/, '');
@@ -209,7 +219,8 @@ export function normalizeFilePath(rawInput: string, baseCwd?: string): string | 
     cleaned.startsWith('/tmp/') ||
     cleaned.startsWith('/private/tmp/') ||
     cleaned.startsWith('/var/folders/') ||
-    cleaned.startsWith('/private/var/folders/')
+    cleaned.startsWith('/private/var/folders/') ||
+    /^[a-z]:\\windows(?:\\|$)/i.test(cleaned)
   ) {
     return null;
   }
@@ -370,7 +381,7 @@ export function isProcessScreenshotImage(filePath: string, fileName?: string): b
   }
 
   // Office unpacked media folders (ppt/media, word/media)
-  if (/\/(?:ppt|word|xl)\/media\//i.test(filePath)) {
+  if (/[\\/](?:ppt|word|xl)[\\/]media[\\/]/i.test(filePath)) {
     return true;
   }
 
@@ -492,7 +503,7 @@ export function isMetaInstructionDoc(filePath: string, fileName?: string): boole
   const base = (fileName || path.basename(filePath)).toLowerCase();
   if (META_INSTRUCTION_DOC_NAMES.has(base)) return true;
   if (/^构建记录[_-]/.test(base) || /^一键构建记录[_-]/.test(base)) return true;
-  if (filePath.includes('/04_构建记录/')) return true;
+  if (/[\\/]04_构建记录[\\/]/.test(filePath)) return true;
   return false;
 }
 
@@ -554,18 +565,27 @@ export function computeVisualStemKey(canonicalPath: string, ext: string): string
 
 const gitRootCache = new Map<string, string>();
 
+function isSameLocalPath(a: string, b: string): boolean {
+  if (process.platform === 'win32') {
+    return path.normalize(a).toLowerCase() === path.normalize(b).toLowerCase();
+  }
+  return a === b;
+}
+
 export function computeUnifiedProjectKey(rawDir: string): { unifiedKey: string; displayName: string; rootPath: string } {
   const normalized = normalizeFilePath(rawDir) || '';
-  if (!normalized || normalized === os.homedir()) {
+  const home = os.homedir();
+  if (!normalized || isSameLocalPath(normalized, home)) {
     return {
       unifiedKey: 'unassigned',
       displayName: '未归属目录',
-      rootPath: normalized || os.homedir(),
+      rootPath: normalized || home,
     };
   }
 
   // Check cache first
-  const cached = gitRootCache.get(normalized);
+  const cacheKey = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  const cached = gitRootCache.get(cacheKey);
   if (cached) {
     return {
       unifiedKey: cached,
@@ -574,12 +594,11 @@ export function computeUnifiedProjectKey(rawDir: string): { unifiedKey: string; 
     };
   }
 
-  // Walk upward up to 4 levels to find .git root (stop before home dir)
-  const home = os.homedir();
+  // Walk upward up to 4 levels to find .git root (stop before home dir or drive root)
   let cur = normalized;
   let gitRoot: string | null = null;
   for (let depth = 0; depth < 5; depth++) {
-    if (!cur || cur === '/' || cur === home) break;
+    if (!cur || cur === path.parse(cur).root || isSameLocalPath(cur, home)) break;
     try {
       if (fs.existsSync(path.join(cur, '.git'))) {
         gitRoot = cur;
@@ -594,7 +613,7 @@ export function computeUnifiedProjectKey(rawDir: string): { unifiedKey: string; 
   }
 
   const resolvedRoot = gitRoot || normalized;
-  gitRootCache.set(normalized, resolvedRoot);
+  gitRootCache.set(cacheKey, resolvedRoot);
 
   return {
     unifiedKey: resolvedRoot,

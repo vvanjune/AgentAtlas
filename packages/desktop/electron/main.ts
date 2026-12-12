@@ -11,6 +11,7 @@ import {
   dialog,
   ipcMain,
   nativeImage,
+  nativeTheme,
   net,
   protocol,
   shell,
@@ -264,14 +265,14 @@ async function generateAndCacheThumb(
     });
   }
 
-  // 3. macOS QuickLook thumbnail for PDF / DOCX / PPTX / XLSX / KEY (strict concurrency cap = 3)
+  // 3. Native OS thumbnail for PDF / DOCX / PPTX / XLSX / KEY / TIFF (strict concurrency cap = 3)
   return docThumbLimiter.run(async () => {
     const img = await withTimeout(
       nativeImage.createThumbnailFromPath(srcPath, {
         width: 440,
         height: 320,
       }),
-      1500
+      process.platform === 'darwin' ? 1500 : 3000
     );
     if (!img || img.isEmpty()) return null;
     const jpg = img.toJPEG(80);
@@ -334,7 +335,7 @@ async function generateAndCachePdfPreview(srcPath: string, previewPath: string):
         width: 960,
         height: 1200,
       }),
-      2500
+      process.platform === 'darwin' ? 2500 : 4000
     );
     if (!img || img.isEmpty()) return null;
     const png = img.toPNG();
@@ -637,6 +638,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('atlas:updateSettings', (_evt, patch: Partial<AtlasSettings>) => {
     const prev = currentSettings;
     const saved = saveSettingsToDisk({ ...prev, ...patch });
+    if (prev.theme !== saved.theme) {
+      nativeTheme.themeSource = saved.theme;
+    }
     const watcherChanged =
       prev.backgroundWatchEnabled !== saved.backgroundWatchEnabled ||
       prev.watchDebounceSec !== saved.watchDebounceSec ||
@@ -721,9 +725,13 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('atlas:getTree', (_evt, options: TreeFilterOptions) => requireDb().buildTree(options));
+  ipcMain.handle('atlas:loadTreeOverflow', (_evt, req) => requireDb().loadTreeOverflow(req));
+  ipcMain.handle('atlas:queryBranchArtifacts', (_evt, options) => requireDb().queryBranchArtifacts(options));
   ipcMain.handle('atlas:getArtifacts', (_evt, options) => requireDb().getArtifactsWithContext(options));
   ipcMain.handle('atlas:getProvenance', (_evt, artifactId: string) => {
-    return requireDb().getArtifactProvenance(artifactId);
+    const db = requireDb();
+    db.refreshArtifactsDiskStatus([artifactId]);
+    return db.getArtifactProvenance(artifactId);
   });
   ipcMain.handle('atlas:listDeliveryBatches', (_evt, options) => requireDb().listDeliveryBatches(options));
   ipcMain.handle('atlas:openOriginalChat', async (_evt, sessionId: string) => {
@@ -805,7 +813,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('atlas:revealInFinder', (_evt, artifactId: string) => {
     const art = requireDb().getArtifactById(artifactId);
     if (!art || !fs.existsSync(art.canonicalPath)) return false;
-    shell.showItemInFolder(art.canonicalPath);
+    shell.showItemInFolder(path.normalize(art.canonicalPath));
     return true;
   });
 
@@ -850,11 +858,19 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('atlas:applyRelocatePath', (_evt, artifactId: string, newPath: string) => {
     const db = requireDb();
+    const existing = db.getArtifactByPath(newPath);
+    if (existing && existing.id !== artifactId) {
+      const choice = dialog.showMessageBoxSync({
+        type: 'warning', title: '确认合并文件记录',
+        message: '所选文件已有索引。合并后将共用溯源记录，无法撤销。',
+        detail: newPath, buttons: ['取消', '确认合并'], defaultId: 0, cancelId: 0,
+      });
+      if (choice !== 1) return null;
+    }
     const fp = statAndFingerprint(newPath, undefined, undefined, undefined, true);
     if (!fp.exists) return null;
-    return db.updateArtifactMeta(artifactId, {
-      canonicalPath: newPath,
-      existsOnDisk: true,
+    return db.relocateArtifact(artifactId, newPath, {
+      exists: true,
       fileSize: fp.fileSize,
       mtimeMs: fp.mtimeMs,
       contentHash: fp.contentHash,
@@ -938,6 +954,7 @@ async function reconfigureBackgroundWatcher(): Promise<void> {
     const dir = getAgentDataDir('workbuddy');
     candidates.push(
       path.join(dir, 'workbuddy.db'),
+      path.join(dir, 'workbuddy.db-wal'),
       path.join(dir, 'artifact-index')
     );
   }
@@ -952,7 +969,8 @@ async function reconfigureBackgroundWatcher(): Promise<void> {
   const checks = await Promise.all(
     candidates.map(async (p) => {
       try {
-        await fs.promises.access(p);
+        // Watch WAL creation even when the agent starts after AgentAtlas.
+        await fs.promises.access(path.dirname(p));
         return p;
       } catch {
         return null;
@@ -987,31 +1005,37 @@ async function reconfigureBackgroundWatcher(): Promise<void> {
 
   sourceWatcher.on('change', scheduleIncrementalSync);
   sourceWatcher.on('add', scheduleIncrementalSync);
+  sourceWatcher.on('unlink', scheduleIncrementalSync);
   sourceWatcher.on('error', () => {});
 }
 
 function buildNativeMenu(): void {
+  const isMac = process.platform === 'darwin';
   const template: MenuItemConstructorOptions[] = [
-    {
-      label: app.name,
-      submenu: [
-        { role: 'about', label: '关于 AgentAtlas' },
-        { type: 'separator' },
-        {
-          label: '设置…',
-          accelerator: 'CmdOrCtrl+,',
-          click: () => sendToRenderer('atlas:menuCommand', 'open-settings'),
-        },
-        { type: 'separator' },
-        { role: 'services' },
-        { type: 'separator' },
-        { role: 'hide', label: '隐藏 AgentAtlas' },
-        { role: 'hideOthers' },
-        { role: 'unhide' },
-        { type: 'separator' },
-        { role: 'quit', label: '退出 AgentAtlas' },
-      ],
-    },
+    ...(isMac
+      ? [
+          {
+            label: app.name,
+            submenu: [
+              { role: 'about', label: '关于 AgentAtlas' },
+              { type: 'separator' },
+              {
+                label: '设置…',
+                accelerator: 'CmdOrCtrl+,',
+                click: () => sendToRenderer('atlas:menuCommand', 'open-settings'),
+              },
+              { type: 'separator' },
+              { role: 'services' },
+              { type: 'separator' },
+              { role: 'hide', label: '隐藏 AgentAtlas' },
+              { role: 'hideOthers' },
+              { role: 'unhide' },
+              { type: 'separator' },
+              { role: 'quit', label: '退出 AgentAtlas' },
+            ] as MenuItemConstructorOptions[],
+          },
+        ]
+      : []),
     {
       label: '文件',
       submenu: [
@@ -1030,8 +1054,18 @@ function buildNativeMenu(): void {
           accelerator: 'CmdOrCtrl+Shift+R',
           click: () => sendToRenderer('atlas:menuCommand', 'trigger-full-sync'),
         },
+        ...(isMac
+          ? []
+          : [
+              { type: 'separator' as const },
+              {
+                label: '偏好设置…',
+                accelerator: 'CmdOrCtrl+,',
+                click: () => sendToRenderer('atlas:menuCommand', 'open-settings'),
+              },
+            ]),
         { type: 'separator' },
-        { role: 'close', label: '关闭窗口' },
+        isMac ? { role: 'close', label: '关闭窗口' } : { role: 'quit', label: '退出 AgentAtlas' },
       ],
     },
     {
@@ -1077,7 +1111,9 @@ function buildNativeMenu(): void {
     },
     {
       label: '窗口',
-      submenu: [{ role: 'minimize' }, { role: 'zoom' }, { type: 'separator' }, { role: 'front' }],
+      submenu: isMac
+        ? [{ role: 'minimize' }, { role: 'zoom' }, { type: 'separator' }, { role: 'front' }]
+        : [{ role: 'minimize', label: '最小化' }, { role: 'close', label: '关闭窗口' }],
     },
   ];
 
@@ -1086,6 +1122,7 @@ function buildNativeMenu(): void {
 
 function createMainWindow(): void {
   const preloadPath = path.join(import.meta.dirname, 'preload.cjs');
+  const isMac = process.platform === 'darwin';
 
   mainWindow = new BrowserWindow({
     width: 1460,
@@ -1093,10 +1130,11 @@ function createMainWindow(): void {
     minWidth: 1080,
     minHeight: 680,
     title: 'AgentAtlas — 多 Agent 产出溯源树',
-    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
-    trafficLightPosition: { x: 16, y: 15 },
-    vibrancy: process.platform === 'darwin' ? 'sidebar' : undefined,
-    backgroundColor: '#0c0f16',
+    titleBarStyle: isMac ? 'hiddenInset' : 'default',
+    trafficLightPosition: isMac ? { x: 16, y: 15 } : undefined,
+    vibrancy: isMac ? 'sidebar' : undefined,
+    autoHideMenuBar: !isMac,
+    backgroundColor: currentSettings.theme === 'light' ? '#f8fafc' : '#0c0f16',
     show: false,
     webPreferences: {
       preload: preloadPath,
@@ -1107,7 +1145,7 @@ function createMainWindow(): void {
   });
 
   mainWindow.once('ready-to-show', () => {
-    if (process.env.ATLAS_SMOKE_DIR) {
+    if (!app.isPackaged && process.env.ATLAS_SMOKE_DIR) {
       mainWindow?.showInactive();
     } else {
       mainWindow?.show();
@@ -1115,7 +1153,7 @@ function createMainWindow(): void {
   });
 
   // Optional automated visual smoke test capture (only runs when ATLAS_SMOKE_DIR is explicitly set)
-  const smokeDir = process.env.ATLAS_SMOKE_DIR;
+  const smokeDir = app.isPackaged ? undefined : process.env.ATLAS_SMOKE_DIR;
   if (smokeDir) {
     fs.mkdirSync(smokeDir, { recursive: true });
     const consoleErrors: string[] = [];
@@ -1152,7 +1190,7 @@ function createMainWindow(): void {
         await mainWindow!.webContents.executeJavaScript(`
           (() => {
             const buttons = Array.from(document.querySelectorAll('aside button'));
-            const projBtn = buttons.find((b) => b.textContent && b.textContent.includes('老年HIV'));
+            const projBtn = buttons.find((b) => b.textContent && b.textContent.includes('模拟项目'));
             if (projBtn) projBtn.click();
           })()
         `);
@@ -1214,7 +1252,7 @@ function createMainWindow(): void {
     });
   }
 
-  const devUrl = process.env.ATLAS_DEV_URL;
+  const devUrl = app.isPackaged ? undefined : process.env.ATLAS_DEV_URL;
   if (devUrl) {
     void mainWindow.loadURL(devUrl);
   } else {
@@ -1228,7 +1266,9 @@ function createMainWindow(): void {
 }
 
 app.whenReady().then(() => {
+  if (process.platform === 'win32') app.setAppUserModelId('com.agentatlas.desktop');
   loadSettingsFromDisk();
+  nativeTheme.themeSource = currentSettings.theme;
   atlasDb = new AtlasDatabase();
   syncManager = new SyncManager(atlasDb);
 

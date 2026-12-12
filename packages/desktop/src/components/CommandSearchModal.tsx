@@ -52,6 +52,7 @@ export function CommandSearchModal({ open, enabledAgents, onClose, onPickArtifac
       setResults([]);
       return;
     }
+    let cancelled = false;
     const timer = setTimeout(() => {
       void window.atlasApi
         .searchArtifacts(query, {
@@ -62,11 +63,15 @@ export function CommandSearchModal({ open, enabledAgents, onClose, onPickArtifac
           producedOnly,
         })
         .then((list) => {
+          if (cancelled) return;
           setResults(list);
           setActiveIndex(0);
         });
     }, 100);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [query, selectedCategories, producedOnly, enabledAgents, open]);
 
   if (!open) return null;

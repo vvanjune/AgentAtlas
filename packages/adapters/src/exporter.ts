@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   type AtlasDatabase,
+  type ExportArtifactBundleItem,
   type ExportRequestDTO,
   type ExportResultDTO,
 } from '@agent-atlas/core';
@@ -26,9 +27,28 @@ interface ManifestEntry {
   }>;
 }
 
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?: *\.|$)/i;
+const RESERVED_MANIFEST_NAMES = new Set(['manifest.json', 'provenance_manifest.md']);
+
 function sanitizeDirName(name: string): string {
-  const cleaned = name.replace(/[/:*?"<>|\\]+/g, '_').trim();
-  return cleaned && cleaned !== '.' && cleaned !== '..' ? cleaned : 'untitled';
+  const cleaned = name.replace(/[\x00-\x1f/:*?"<>|\\]+/g, '_').trim().replace(/[. ]+$/, '');
+  if (!cleaned || cleaned === '.' || cleaned === '..') return 'untitled';
+  return WINDOWS_RESERVED_NAME_RE.test(cleaned) ? `_${cleaned}` : cleaned;
+}
+
+function sanitizeFileName(name: string): string {
+  name = name.replace(/[. ]+$/, '');
+  const ext = path.extname(name);
+  const rawStem = ext ? name.slice(0, -ext.length) : name;
+  const cleanedStem = rawStem.replace(/[\x00-\x1f/:*?"<>|\\]+/g, '_').trim().replace(/[. ]+$/, '');
+  const cleanedExt = ext.replace(/[\x00-\x1f/:*?"<>|\\]+/g, '_').trim();
+  const stem =
+    !cleanedStem || cleanedStem === '.' || cleanedStem === '..'
+      ? 'untitled'
+      : WINDOWS_RESERVED_NAME_RE.test(cleanedStem)
+        ? `_${cleanedStem}`
+        : cleanedStem;
+  return `${stem}${cleanedExt}`;
 }
 
 function hashExportedFile(file: string): string {
@@ -45,15 +65,19 @@ function hashExportedFile(file: string): string {
   }
 }
 
-function resolveUniqueTargetPath(dir: string, fileName: string): string {
-  const ext = path.extname(fileName);
-  const stem = path.basename(fileName, ext);
-  let candidate = path.join(dir, fileName);
+function resolveUniqueTargetPath(dir: string, fileName: string, usedLowerNames: Set<string>): string {
+  const safeName = sanitizeFileName(fileName);
+  const ext = path.extname(safeName);
+  const stem = ext ? safeName.slice(0, -ext.length) : safeName;
+  let candidateName = safeName;
+  let candidate = path.join(dir, candidateName);
   let counter = 2;
-  while (fs.existsSync(candidate)) {
-    candidate = path.join(dir, `${stem}_${counter}${ext}`);
+  while (usedLowerNames.has(candidateName.toLowerCase()) || fs.existsSync(candidate)) {
+    candidateName = `${stem}_${counter}${ext}`;
+    candidate = path.join(dir, candidateName);
     counter++;
   }
+  usedLowerNames.add(candidateName.toLowerCase());
   return candidate;
 }
 
@@ -70,29 +94,61 @@ export function exportCollectionBundle(db: AtlasDatabase, req: ExportRequestDTO)
 
   const stamp = new Date().toISOString().slice(0, 10);
   const exportRoot = fs.mkdtempSync(path.join(req.targetDir, `${sanitizeDirName(collection.name)}_bundle_${stamp}_`));
+  const includeManifest = req.includeManifest !== false;
+
+  const usedNamesByDir = new Map<string, Set<string>>();
+  const getUsedSet = (dirPath: string): Set<string> => {
+    let s = usedNamesByDir.get(dirPath);
+    if (!s) {
+      s = new Set<string>();
+      if (includeManifest && dirPath === exportRoot) {
+        for (const reserved of RESERVED_MANIFEST_NAMES) s.add(reserved);
+      }
+      usedNamesByDir.set(dirPath, s);
+    }
+    return s;
+  };
+  // Pre-seed exportRoot reservations immediately
+  getUsedSet(exportRoot);
 
   const nodes = db.listCollectionNodes(collection.id);
   const items = db.listCollectionItems(collection.id);
 
-  // Build folder path map
+  // Build conflict-free folder path map (respecting reserved manifest names & case-insensitive collisions)
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
-  const getNodeRelPath = (nodeId: string | null): string => {
-    const segs: string[] = [];
-    let curId = nodeId;
-    const guard = new Set<string>();
-    while (curId && nodeById.has(curId) && !guard.has(curId)) {
-      guard.add(curId);
-      const n = nodeById.get(curId)!;
-      segs.unshift(sanitizeDirName(n.name));
-      curId = n.parentNodeId;
+  const nodeRelPathMap = new Map<string, string>();
+  const resolveNodeRelPath = (nodeId: string | null, visiting = new Set<string>()): string => {
+    if (!nodeId || !nodeById.has(nodeId) || visiting.has(nodeId)) return '';
+    const cached = nodeRelPathMap.get(nodeId);
+    if (cached !== undefined) return cached;
+
+    visiting.add(nodeId);
+    const n = nodeById.get(nodeId)!;
+    const parentRel = n.parentNodeId ? resolveNodeRelPath(n.parentNodeId, visiting) : '';
+    const parentAbs = parentRel ? path.join(exportRoot, parentRel) : exportRoot;
+    const usedInParent = getUsedSet(parentAbs);
+
+    const baseDirName = sanitizeDirName(n.name);
+    let candidateName = baseDirName;
+    let counter = 2;
+    while (usedInParent.has(candidateName.toLowerCase())) {
+      candidateName = `${baseDirName}_${counter}`;
+      counter++;
     }
-    return segs.join(path.sep);
+    usedInParent.add(candidateName.toLowerCase());
+
+    const rel = parentRel ? path.join(parentRel, candidateName) : candidateName;
+    nodeRelPathMap.set(nodeId, rel);
+    return rel;
   };
+  for (const n of nodes) {
+    resolveNodeRelPath(n.id);
+  }
 
   // Expand items (both single artifacts and whole sessions)
   const artifactJobs: Array<{ artifactId: string; folderRel: string; customLabel: string; itemNote: string }> = [];
   for (const item of items) {
-    const folderRel = getNodeRelPath(item.nodeId);
+    const folderRel = resolveNodeRelPath(item.nodeId);
     if (item.itemType === 'artifact') {
       artifactJobs.push({
         artifactId: item.refId,
@@ -113,6 +169,11 @@ export function exportCollectionBundle(db: AtlasDatabase, req: ExportRequestDTO)
     }
   }
 
+  // Batch-load all required artifacts + top-5 provenance events (avoids O(N) full provenance queries)
+  const exportDataMap: Map<string, ExportArtifactBundleItem> = db.getArtifactsForExport(
+    artifactJobs.map((j) => j.artifactId)
+  );
+
   const manifestEntries: ManifestEntry[] = [];
   const errors: string[] = [];
   let exportedFiles = 0;
@@ -124,9 +185,12 @@ export function exportCollectionBundle(db: AtlasDatabase, req: ExportRequestDTO)
     if (seenExportKey.has(dedupeKey)) continue;
     seenExportKey.add(dedupeKey);
 
-    const prov = db.getArtifactProvenance(job.artifactId);
-    if (!prov) continue;
-    const art = prov.artifact;
+    const bundleItem = exportDataMap.get(job.artifactId);
+    if (!bundleItem) {
+      skippedMissing++;
+      continue;
+    }
+    const art = bundleItem.artifact;
 
     if (req.onlyFinal && art.statusFlag !== 'final') continue;
 
@@ -136,27 +200,38 @@ export function exportCollectionBundle(db: AtlasDatabase, req: ExportRequestDTO)
     }
 
     const destDir = job.folderRel ? path.join(exportRoot, job.folderRel) : exportRoot;
-    fs.mkdirSync(destDir, { recursive: true });
+
 
     const baseName = job.customLabel
       ? job.customLabel.endsWith(art.ext)
-        ? sanitizeDirName(job.customLabel)
+        ? sanitizeFileName(job.customLabel)
         : `${sanitizeDirName(job.customLabel)}${art.ext}`
       : art.fileName;
 
-    const destPath = resolveUniqueTargetPath(destDir, baseName);
+    const destPath = resolveUniqueTargetPath(destDir, baseName, getUsedSet(destDir));
+    let createdDest = false;
 
     try {
+      fs.mkdirSync(destDir, { recursive: true });
+      if (fs.existsSync(destPath)) {
+        throw new Error(`目标文件已存在，拒绝覆盖: ${path.basename(destPath)}`);
+      }
       if (req.mode === 'hardlink') {
         try {
           fs.linkSync(art.canonicalPath, destPath);
         } catch {
-          fs.copyFileSync(art.canonicalPath, destPath);
+          if (fs.existsSync(destPath)) {
+            throw new Error(`硬链接回退复制时目标已存在: ${path.basename(destPath)}`);
+          }
+          fs.copyFileSync(art.canonicalPath, destPath, fs.constants.COPYFILE_EXCL);
         }
       } else {
-        fs.copyFileSync(art.canonicalPath, destPath);
+        fs.copyFileSync(art.canonicalPath, destPath, fs.constants.COPYFILE_EXCL);
       }
-      exportedFiles++;
+      createdDest = true;
+
+      const contentHash = hashExportedFile(destPath);
+      const fileSize = fs.statSync(destPath).size;
 
       manifestEntries.push({
         exportedRelativePath: path.relative(exportRoot, destPath),
@@ -165,9 +240,9 @@ export function exportCollectionBundle(db: AtlasDatabase, req: ExportRequestDTO)
         category: art.category,
         statusFlag: art.statusFlag,
         userNote: job.itemNote || art.userNote,
-        contentHash: hashExportedFile(destPath),
-        fileSize: fs.statSync(destPath).size,
-        provenance: prov.events.slice(0, 5).map((e) => ({
+        contentHash,
+        fileSize,
+        provenance: bundleItem.events.map((e) => ({
           agentType: e.agentType,
           projectName: e.projectName,
           sessionTitle: e.sessionTitle,
@@ -176,21 +251,32 @@ export function exportCollectionBundle(db: AtlasDatabase, req: ExportRequestDTO)
           commandSnippet: req.includePrivateProvenance ? e.commandSnippet : '',
         })),
       });
+      exportedFiles++;
     } catch (err) {
+      if (createdDest) {
+        try {
+          fs.unlinkSync(destPath);
+        } catch {
+          // ignore cleanup error
+        }
+      }
       errors.push(`${art.fileName}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  const manifestMarkdownPath = path.join(exportRoot, 'PROVENANCE_MANIFEST.md');
-  const manifestJsonPath = path.join(exportRoot, 'manifest.json');
+  let manifestMarkdownPath = '';
+  let manifestJsonPath = '';
 
-  if (req.includeManifest !== false) {
+  if (includeManifest) {
+    const mdTarget = path.join(exportRoot, 'PROVENANCE_MANIFEST.md');
+    const jsonTarget = path.join(exportRoot, 'manifest.json');
+
     const mdLines: string[] = [
       `# ${collection.name} — 产出溯源归档清单`,
       '',
       `- **导出时间**：${new Date().toLocaleString('zh-CN')}`,
       `- **导出模式**：${req.mode === 'hardlink' ? '硬链接（与源文件共享内容，不可链接时复制）' : '独立复制'}`,
-      `- **已归档文件数**：${exportedFiles}（跳过缺失文件：${skippedMissing}）`,
+      `- **已归档文件数**：${exportedFiles}（跳过缺失文件：${skippedMissing}${errors.length > 0 ? `，失败：${errors.length}` : ''}）`,
       collection.description ? `- **专题说明**：${collection.description}` : '',
       '',
       '---',
@@ -216,22 +302,34 @@ export function exportCollectionBundle(db: AtlasDatabase, req: ExportRequestDTO)
       mdLines.push('');
     }
 
-    fs.writeFileSync(manifestMarkdownPath, mdLines.join('\n'), 'utf8');
-    fs.writeFileSync(
-      manifestJsonPath,
-      JSON.stringify(
-        {
-          collection: { id: collection.id, name: collection.name, description: collection.description },
-          exportedAt: new Date().toISOString(),
-          exportedFiles,
-          skippedMissing,
-          entries: manifestEntries,
-        },
-        null,
-        2
-      ),
-      'utf8'
-    );
+    try {
+      fs.writeFileSync(mdTarget, mdLines.join('\n'), { encoding: 'utf8', flag: 'wx' });
+      manifestMarkdownPath = mdTarget;
+    } catch (err) {
+      errors.push(`PROVENANCE_MANIFEST.md 写入失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    try {
+      fs.writeFileSync(
+        jsonTarget,
+        JSON.stringify(
+          {
+            collection: { id: collection.id, name: collection.name, description: collection.description },
+            exportedAt: new Date().toISOString(),
+            exportedFiles,
+            skippedMissing,
+            failedFiles: errors.length,
+            entries: manifestEntries,
+          },
+          null,
+          2
+        ),
+        { encoding: 'utf8', flag: 'wx' }
+      );
+      manifestJsonPath = jsonTarget;
+    } catch (err) {
+      errors.push(`manifest.json 写入失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   return {

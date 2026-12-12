@@ -91,7 +91,7 @@ export class WorkBuddyAdapter implements AgentAdapter {
               const unified = computeUnifiedProjectKey(root);
               const localId = stableId('proj', 'workbuddy', 'space', extId);
               spaceProjectMap.set(extId, localId);
-              ctx.db.upsertProject({
+              if (ctx.db.upsertProject({
                 id: localId,
                 agentType: 'workbuddy',
                 externalId: extId,
@@ -100,8 +100,9 @@ export class WorkBuddyAdapter implements AgentAdapter {
                 unifiedKey: unified.unifiedKey,
                 createdAtMs: parseTimestampMs(sp.created_at, started),
                 updatedAtMs: parseTimestampMs(sp.updated_at, started),
-              });
-              stats.projectsIndexed++;
+              })) {
+                stats.projectsIndexed++;
+              }
             }
           });
         } catch {
@@ -133,7 +134,7 @@ export class WorkBuddyAdapter implements AgentAdapter {
               if (!projectId) {
                 projectId = stableId('proj', 'workbuddy', 'cwd', unified.unifiedKey);
                 cwdProjCache.set(unified.unifiedKey, projectId);
-                ctx.db.upsertProject({
+                if (ctx.db.upsertProject({
                   id: projectId,
                   agentType: 'workbuddy',
                   externalId: unified.unifiedKey,
@@ -142,8 +143,9 @@ export class WorkBuddyAdapter implements AgentAdapter {
                   unifiedKey: unified.unifiedKey,
                   createdAtMs,
                   updatedAtMs,
-                });
-                stats.projectsIndexed++;
+                })) {
+                  stats.projectsIndexed++;
+                }
               }
             }
 
@@ -164,8 +166,10 @@ export class WorkBuddyAdapter implements AgentAdapter {
               createdAtMs,
               updatedAtMs,
             };
-            ctx.db.upsertSession(record);
-            stats.sessionsIndexed++;
+            stats.scannedSessions = (stats.scannedSessions ?? 0) + 1;
+            if (ctx.db.upsertSession(record)) {
+              stats.sessionsIndexed++;
+            }
 
             sessionMetaMap.set(extId, record);
           }
@@ -210,7 +214,7 @@ export class WorkBuddyAdapter implements AgentAdapter {
     const sessionId = stableId('sess', 'workbuddy', extId);
     const unified = computeUnifiedProjectKey(fallbackCwd || this.wbWorkDir);
     const projId = stableId('proj', 'workbuddy', 'cwd', unified.unifiedKey);
-    ctx.db.upsertProject({
+    if (ctx.db.upsertProject({
       id: projId,
       agentType: 'workbuddy',
       externalId: unified.unifiedKey,
@@ -219,7 +223,9 @@ export class WorkBuddyAdapter implements AgentAdapter {
       unifiedKey: unified.unifiedKey,
       createdAtMs: ts,
       updatedAtMs: ts,
-    });
+    })) {
+      stats.projectsIndexed++;
+    }
     const previous = ctx.db.getSessionById(sessionId);
     const meta: WorkBuddySession = {
       id: sessionId,
@@ -236,8 +242,9 @@ export class WorkBuddyAdapter implements AgentAdapter {
       createdAtMs: ts,
       updatedAtMs: ts,
     };
-    ctx.db.upsertSession(meta);
-    stats.sessionsIndexed++;
+    if (ctx.db.upsertSession(meta)) {
+      stats.sessionsIndexed++;
+    }
     sessionMetaMap.set(extId, meta);
     return meta;
   }

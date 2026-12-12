@@ -68,7 +68,8 @@ const SHELL_CONTROL_WORDS = new Set([
 function unwrapShellCommand(command: string): string {
   const trimmed = command.trim();
   const m = trimmed.match(/^(?:(?:\/usr)?\/bin\/)?(?:z|ba|da)?sh\s+-[a-z]*c\s+([\s\S]+)$/)
-    ?? trimmed.match(/^(?:powershell|pwsh)(?:\.exe)?\s+(?:-[\w-]+\s+)*?-(?:command|c)\s+([\s\S]+)$/i);
+    ?? trimmed.match(/^(?:powershell|pwsh)(?:\.exe)?\s+(?:-[\w-]+\s+)*?-(?:command|c)\s+([\s\S]+)$/i)
+    ?? trimmed.match(/^cmd(?:\.exe)?\s+(?:\/[a-z]+\s+)*?\/c\s+([\s\S]+)$/i);
   if (!m) return trimmed;
   let body = m[1].trim();
   if ((body.startsWith('"') && body.endsWith('"')) || (body.startsWith("'") && body.endsWith("'"))) {

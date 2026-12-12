@@ -23,6 +23,8 @@ const api = {
   openAtlasDataDir: () => ipcRenderer.invoke('atlas:openAtlasDataDir'),
 
   getTree: (options: unknown) => ipcRenderer.invoke('atlas:getTree', options),
+  loadTreeOverflow: (req: unknown) => ipcRenderer.invoke('atlas:loadTreeOverflow', req),
+  queryBranchArtifacts: (options: unknown) => ipcRenderer.invoke('atlas:queryBranchArtifacts', options),
   getArtifacts: (options?: unknown) => ipcRenderer.invoke('atlas:getArtifacts', options),
   getProvenance: (artifactId: string) => ipcRenderer.invoke('atlas:getProvenance', artifactId),
   listDeliveryBatches: (options: unknown) => ipcRenderer.invoke('atlas:listDeliveryBatches', options),

@@ -48,7 +48,7 @@ function getVisualPreviewSrc(art: ArtifactRecord): string {
 }
 
 function getParentFolderName(canonicalPath: string): string {
-  const parts = canonicalPath.split('/').filter(Boolean);
+  const parts = canonicalPath.split(/[\\/]/).filter(Boolean);
   return parts.length >= 2 ? parts[parts.length - 2] : '';
 }
 
@@ -252,7 +252,7 @@ export function VersionCompareModal({
           <button
             type="button"
             onClick={() => void window.atlasApi.quickLookFile(art.id)}
-            title="Quick Look 预览"
+            title={window.atlasApi.platform === 'win32' ? '系统预览' : 'Quick Look 预览'}
             className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-1.5 text-[var(--text-secondary)] hover:border-indigo-400 hover:text-[var(--text-primary)]"
           >
             <Eye className="h-3.5 w-3.5" />
@@ -260,7 +260,7 @@ export function VersionCompareModal({
           <button
             type="button"
             onClick={() => void window.atlasApi.revealInFinder(art.id)}
-            title="在 Finder 中定位"
+            title={window.atlasApi.platform === 'win32' ? '在文件资源管理器中定位' : '在 Finder 中定位'}
             className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-1.5 text-[var(--text-secondary)] hover:border-indigo-400 hover:text-[var(--text-primary)]"
           >
             <FolderOpen className="h-3.5 w-3.5" />
